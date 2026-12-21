@@ -39,8 +39,13 @@ describe("formatAnalysisProgress", () => {
 
 describe("formatAnalysisSummary", () => {
   it("reports successes and failures", () => {
-    expect(formatAnalysisSummary({ analyzedCount: 3, failedCount: 1 })).toBe(
+    expect(formatAnalysisSummary({ analyzedCount: 3, failedCount: 1, skippedCount: 0 })).toBe(
       "3 tracks analyzed · 1 failure",
     );
+  });
+
+  it("distinguishes stale results from decoding errors", () => {
+    expect(formatAnalysisSummary({ analyzedCount: 0, failedCount: 0, skippedCount: 1 }))
+      .toBe("1 skipped after changes — reanalyze to retry");
   });
 });

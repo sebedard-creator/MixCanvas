@@ -1,6 +1,9 @@
 export const DEFAULT_MIN_TIMELINE_ZOOM = 4;
 export const MAX_TIMELINE_ZOOM = 96;
 
+/** Redraw the timeline before scrolling can exhaust the waveform margin. */
+export const VIEW_RENDER_STEP_PX = 192;
+
 /**
  * Share of the window the project occupies once zoomed all the way out.
  *
@@ -60,6 +63,21 @@ export function timelineContentLayout(
   };
 }
 
+/** Beat zero in viewport pixels, including the virtual space used in follow mode. */
+export function timelineOriginPx(layout: ReturnType<typeof timelineContentLayout>): number {
+  return layout.paddingPx + layout.offsetPx;
+}
+
+/** The transport, not a manual browsing position, drives the overview marker. */
+export function timelinePlayheadX(
+  positionBeat: number,
+  pixelsPerBeat: number,
+  layout: ReturnType<typeof timelineContentLayout>,
+): number {
+  if (layout.paddingPx > 0) return layout.paddingPx;
+  return timelineOriginPx(layout) + positionBeat * pixelsPerBeat;
+}
+
 export function scrollLeftCenteringBeat(
   beat: number,
   viewportWidth: number,
@@ -109,8 +127,8 @@ export function scrollLeftFollowingBeat(
 /**
  * Converts a pointer coordinate inside the ruler or a lane into a timeline
  * beat. The click handler lives on a child of `.timeline-content` (the ruler
- * or a lane), whose client rectangle already includes both the virtual side
- * space and the current native scroll offset. Its local x coordinate is
+ * or a lane), whose client rectangle already includes the centring margin
+ * or the virtual side space and translation. Its local x coordinate is
  * therefore the musical x coordinate exactly; subtracting virtual padding a
  * second time wrongly sent most clicks back to beat zero.
  */

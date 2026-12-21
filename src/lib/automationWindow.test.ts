@@ -1,10 +1,32 @@
 import { describe, expect, it } from "vitest";
 
-import { nodesAcross, visibleBeatRange } from "./automationWindow";
+import { indexAutomation, nodesAcross, visibleBeatRange } from "./automationWindow";
+import { minimumTimelineZoom, timelineContentLayout, timelineOriginPx, VIEW_RENDER_STEP_PX } from "./timelineZoom";
 
 const nodes = [0, 4, 8, 12, 16, 20, 24].map((beat) => ({ beat }));
 
+describe("indexAutomation", () => {
+  it("groups references without changing the manual controls, source order or equal-beat edges", () => {
+    const source = Object.freeze([4, null, 4, 0, 4, null, 0].map((drawGroupId, id) =>
+      Object.freeze({ drawGroupId, id, beat: [12, 30, 6, 18, 6, 20, 2][id] })));
+    const index = indexAutomation(source);
+    expect(index.manual.map((point) => point.id)).toEqual([1, 5]);
+    expect(index.byDraw.get(4)?.map((point) => point.id)).toEqual([2, 4, 0]);
+    expect(index.byDraw.get(0)?.[0]).toBe(source[6]);
+    expect(index.byDraw.get(0)?.[1]).toBe(source[3]);
+    const edited = indexAutomation(source.filter((point) => point.drawGroupId !== 4));
+    expect(edited.byDraw.has(4)).toBe(false);
+    expect(edited.manual).toEqual(index.manual);
+  });
+});
+
 describe("nodesAcross", () => {
+  it("keeps the same side of coincident nodes and a zero-width window", () => {
+    const points = [0, 4, 4, 8, 8, 12].map((beat, id) => ({ beat, id }));
+    expect(nodesAcross(points, 4, 8)).toEqual([points[2], points[3]]);
+    expect(nodesAcross(points, 4, 4)).toEqual([points[2]]);
+    expect(nodesAcross(points, 5, 5)).toEqual([points[2], points[3]]);
+  });
   it("keeps one node on each side of the window", () => {
     const kept = nodesAcross(nodes, 9, 15);
 
@@ -44,8 +66,21 @@ describe("nodesAcross", () => {
 });
 
 describe("visibleBeatRange", () => {
+  it("retains Draw groups at both ends when all 1,000 beats fit the viewport", () => {
+    const zoom = minimumTimelineZoom(1_000, 1_000);
+    const draws = [{ startBeat: 50, endBeat: 90 }, { startBeat: 910, endBeat: 950 }];
+    for (const position of [100, 500, 900]) {
+      const layout = timelineContentLayout(position, zoom, 1_000 * zoom, 1_000);
+      const fromPx = -timelineOriginPx(layout);
+      const { fromBeat, toBeat } = visibleBeatRange(fromPx, zoom, 1_000, VIEW_RENDER_STEP_PX);
+      expect(draws.filter(d => d.endBeat >= fromBeat && d.startBeat <= toBeat)).toEqual(draws);
+      expect(nodesAcross(nodes, fromBeat, toBeat)).toBe(nodes);
+    }
+  });
+
   it("centres the window on the view and adds the margin", () => {
-    const { fromBeat, toBeat } = visibleBeatRange(100, 10, 900, 200);
+    const layout = timelineContentLayout(100, 10, 4_000, 900);
+    const { fromBeat, toBeat } = visibleBeatRange(-timelineOriginPx(layout), 10, 900, 200);
 
     // 450 px de demi-fenetre plus 200 px de marge, a dix pixels le beat.
     expect(fromBeat).toBeCloseTo(100 - 65, 6);

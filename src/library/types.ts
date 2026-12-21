@@ -1,7 +1,7 @@
 /**
  * Version of the beat analysis this build produces. Mirrors
  * `ANALYSIS_ALGORITHM_VERSION` in `src-tauri/src/analysis.rs`: a track cached
- * below this number is re-analysed once at startup, keeping any manual
+ * with no attempt at this version is re-analysed once at startup, keeping any manual
  * correction. Both must be bumped together, or an improved algorithm never
  * reaches the tracks already in the library.
  */
@@ -26,6 +26,7 @@ export interface LibraryTrack {
   analysisStatus: string;
   analysisError: string | null;
   analysisVersion: number;
+  lastAttemptVersion: number;
   isMissing: boolean;
   tempoMatchingEnabled: boolean;
 }
@@ -46,6 +47,7 @@ export interface LibraryImportResult {
  * sans avoir à savoir lesquels de ses champs viennent de changer.
  */
 export interface AnalysisProgress {
+  requestId: string;
   track: LibraryTrack;
   done: number;
   total: number;
@@ -55,4 +57,5 @@ export interface AnalysisBatchResult {
   tracks: LibraryTrack[];
   analyzedCount: number;
   failedCount: number;
+  skippedCount: number;
 }

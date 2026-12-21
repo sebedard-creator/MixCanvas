@@ -85,61 +85,97 @@ pub fn analyze_audio_near(
     hinted_bpm: f64,
     models: &BeatModelPaths,
 ) -> Result<BeatAnalysis, String> {
-    analyze_with_hint(path, Some(hinted_bpm), models)
+    BatchAnalyzer::new(models).analyze(path, Some(hinted_bpm))
 }
 
 pub fn analyze_audio(path: &Path, models: &BeatModelPaths) -> Result<BeatAnalysis, String> {
-    analyze_with_hint(path, None, models)
+    BatchAnalyzer::new(models).analyze(path, None)
 }
 
-fn analyze_with_hint(
-    path: &Path,
-    hinted_bpm: Option<f64>,
-    models: &BeatModelPaths,
-) -> Result<BeatAnalysis, String> {
-    let decoder = open_audio_decoder(path)?;
-    let duration = decoder.total_duration().unwrap_or_default();
-    let sample_rate = decoder.sample_rate().get();
-    let channels = decoder.channels().get();
-    let features = collect_audio_features(
-        decoder,
-        sample_rate,
-        channels,
-        duration,
-        WAVEFORM_BUCKET_COUNT,
-    );
-    let onset = onset_envelope(&features.energy);
-    let kick_onset = onset_envelope(&features.kick_energy);
-    let analyzed_duration = if duration.is_zero() {
-        Duration::from_secs_f64(features.energy.len() as f64 / ENVELOPE_RATE_HZ)
-    } else {
-        duration
-    };
+// Scope the heavy models to one batch. Snap is independent and never waits
+// behind a folder. A failed load is not cached for the next file.
+pub(crate) struct BatchAnalyzer<'a> {
+    paths: &'a BeatModelPaths,
+    tracker: Option<BeatThis<<RtenRuntime as beat_this::Runtime>::Model>>,
+}
 
-    let mut analysis = estimate_model_beat_grid(
-        path,
-        models,
-        &features.kick_energy,
-        analyzed_duration,
-        hinted_bpm,
-    )
-    .or_else(|model_error| {
-        estimate_beat_grid(
-            &onset,
-            &kick_onset,
-            &features.kick_energy,
-            ENVELOPE_RATE_HZ,
-            analyzed_duration,
-            hinted_bpm,
-        )
-        .map_err(|legacy_error| {
-            format!(
-                "The learned beat tracker failed ({model_error}); the fallback analyzer also failed ({legacy_error})."
+impl<'a> BatchAnalyzer<'a> {
+    pub(crate) fn new(paths: &'a BeatModelPaths) -> Self {
+        Self {
+            paths,
+            tracker: None,
+        }
+    }
+
+    fn detect(&mut self, path: &Path) -> Result<beat_this::BeatAnalysis, String> {
+        let mut tracker = match self.tracker.take() {
+            Some(tracker) => tracker,
+            None => BeatThis::new(&RtenRuntime, &self.paths.mel, &self.paths.beats)
+                .map_err(|error| format!("the beat models could not be loaded: {error}"))?,
+        };
+        // Keep the model decoder and its resampler: Rodio's MP3 samples
+        // may differ at full scale. Only reuse a healthy tracker.
+        let detected = tracker
+            .analyze_file(path)
+            .map_err(|error| format!("the learned beat analysis failed: {error}"))?;
+        self.tracker = Some(tracker);
+        Ok(detected)
+    }
+
+    pub(crate) fn analyze(
+        &mut self,
+        path: &Path,
+        hinted_bpm: Option<f64>,
+    ) -> Result<BeatAnalysis, String> {
+        let decoder = open_audio_decoder(path)?;
+        let duration = decoder.total_duration().unwrap_or_default();
+        let sample_rate = decoder.sample_rate().get();
+        let channels = decoder.channels().get();
+        let features = collect_audio_features(
+            decoder,
+            sample_rate,
+            channels,
+            duration,
+            WAVEFORM_BUCKET_COUNT,
+        );
+        let analyzed_duration = if duration.is_zero() {
+            Duration::from_secs_f64(features.energy.len() as f64 / ENVELOPE_RATE_HZ)
+        } else {
+            duration
+        };
+
+        let learned = self.detect(path).and_then(|detected| {
+            estimate_model_beat_grid(
+                &detected,
+                &features.kick_energy,
+                analyzed_duration,
+                hinted_bpm,
             )
-        })
-    })?;
-    analysis.waveform = features.waveform;
-    Ok(analysis)
+        });
+        let mut analysis = match learned {
+            Ok(grid) => grid,
+            Err(model_error) => {
+                let onset = onset_envelope(&features.energy);
+                let kick_onset = onset_envelope(&features.kick_energy);
+                estimate_beat_grid(
+                    &onset,
+                    &kick_onset,
+                    &features.kick_energy,
+                    ENVELOPE_RATE_HZ,
+                    analyzed_duration,
+                    hinted_bpm,
+                )
+                .map_err(|legacy_error| {
+                    format!(
+                        "The learned beat tracker failed ({model_error}); \
+                     the fallback analyzer also failed ({legacy_error})."
+                    )
+                })?
+            }
+        };
+        analysis.waveform = features.waveform;
+        Ok(analysis)
+    }
 }
 
 pub fn analyze_waveform(path: &Path) -> Result<WaveformPeaks, String> {
@@ -734,18 +770,12 @@ fn nearest_beat_with_phase(beat: i64, phase: usize) -> i64 {
 }
 
 fn estimate_model_beat_grid(
-    path: &Path,
-    models: &BeatModelPaths,
+    detected: &beat_this::BeatAnalysis,
     kick_energy: &[f32],
     duration: Duration,
     hinted_bpm: Option<f64>,
 ) -> Result<BeatAnalysis, String> {
-    let mut tracker = BeatThis::new(&RtenRuntime, &models.mel, &models.beats)
-        .map_err(|error| format!("the beat models could not be loaded: {error}"))?;
-    let detected = tracker
-        .analyze_file(path)
-        .map_err(|error| format!("the learned beat analysis failed: {error}"))?;
-    let detected_bpm = beat_this::calculate_bpm(&detected)
+    let detected_bpm = beat_this::calculate_bpm(detected)
         .map(f64::from)
         .ok_or_else(|| "the learned tracker found too few beats".to_owned())?;
     let seed_bpm = hinted_bpm
@@ -1360,6 +1390,9 @@ fn seconds_to_millis(seconds: f64) -> u64 {
         (seconds * 1_000.0).round() as u64
     }
 }
+
+#[cfg(test)]
+mod performance_tests;
 
 #[cfg(test)]
 mod tests {

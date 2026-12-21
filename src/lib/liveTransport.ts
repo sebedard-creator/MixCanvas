@@ -20,6 +20,18 @@ import type { TimelineTransportSnapshot } from "../timeline/types";
 
 type Listener = (snapshot: TimelineTransportSnapshot) => void;
 
+/** A late poll must not overwrite an edit, a seek or a newer poll. */
+export function acceptTransportPoll(
+  transport: LiveTransport,
+  requestedAt: TimelineTransportSnapshot,
+  response: TimelineTransportSnapshot,
+  publishChange: Listener,
+): void {
+  if (transport.read() !== requestedAt || requestedAt.status !== "playing") return;
+  if (response.status === "playing") transport.publish(response);
+  else publishChange(response);
+}
+
 export interface LiveTransport {
   /** L'état le plus récent, quel que soit le moment du cycle de rendu. */
   read(): TimelineTransportSnapshot;

@@ -1,5 +1,807 @@
 # Architecture de MixCanvas
 
+## Distribution Windows x64 — 1.9.6 (2026-12-21)
+
+La version est identique dans `package.json`, `src-tauri/tauri.conf.json`,
+`Cargo.toml` et l’entrée `mixcanvas` de `Cargo.lock`. La compilation Tauri
+`--no-bundle -f embed-resources -- --locked` produit le portable optimisé
+sans installateur. Le fichier de contrôle SHA-256 accompagne l’exécutable.
+Les notes de [1.9.6](release-notes/1.9.6.md) distinguent la migration de
+la bibliothèque locale (schéma 42), SAVE (formats 2 et 3) et PACK (format 4).
+
+## Session de référence v1 et précision du rendu — 2026-12-21
+
+`src-tauri/tests/fixtures/session-v1.json` est un jeu d’essai, pas un
+nouveau format de projet. Les valeurs attendues sont fixes, indépendantes
+des sorties des deux implémentations. `scripts/check.ps1` exécute les
+tests sans musique utilisateur, périphérique audio ni modèle de séparation.
+
+- **Géométrie.** `src/lib/sessionReference.test.ts` et le module Rust
+  `session_reference` lisent le même JSON. La durée d’un temps vaut
+  60 / BPM à son début. Deux rampes (120 → 160 → 80) couvrent les deux
+  sens de conversion, les débords partiels de boucles synchronisées et
+  FREE et un clip FREE non bouclé. Les positions attendues s’appliquent
+  aux bords du dessin, au transport et à chaque tour du plan de rendu.
+- **Audio.** Dans une base en mémoire à 120 BPM, les quatre voies ont
+  des fréquences distinctes par canal. A utilise une paire de stems
+  synthétiques via `StemJob`, B joue à sa vitesse native de 90 BPM avec
+  un Draw de volume, C passe par le vrai rendu BAKE, D porte une grille
+  manuelle, un gain d’EQ et un Draw de pan. Le bus master est neutre.
+  Les fichiers de test sont créés dans un répertoire temporaire unique.
+- **Contrat.** Dix bounces WAV stéréo à 44,1 kHz couvrent création,
+  duplication, coupe, deux Undo, deux Redo, SAVE, LOAD et PACK déplacé.
+  On vérifie la grille, les médias lus, les automations et la sortie.
+  La coupe du BAKE introduit deux raccords neutres sur C (au point de
+  coupe et une trame avant) ; le test contrôle ces valeurs avant de
+  comparer le reste de l’automation. Le signal calculé séparément admet
+  deux unités PCM 16 bits pour le dither et les arrondis. Les comparaisons
+  entre états qui doivent sonner pareil sont **exactes**, sans tolérance.
+
+**Correction.** Une position juste inférieure à une trame entière en
+`f64` peut donner une fraction de 1 en `f32`. À cette borne,
+`audio/timeline.rs::cubic_interpolate` renvoie directement le deuxième
+échantillon. Évaluer le polynôme à cette extrémité introduisait un arrondi
+supplémentaire après la coupe. Les autres fractions, le choix des grains
+WSOLA et le format des projets ne changent pas.
+
+## PACK et relocalisation des projets sous Windows — 2026-12-21
+
+**SAVE** continue d’écrire les formats 2 et 3. Les morceaux restent des
+références et la sauvegarde gère les rendus dans **MixCanvas Files**.
+**PACK** crée un instantané séparé au format 4 dans un dossier vide :
+`Project.mixcanvas` et `Audio/`. Aucun changement du schéma SQLite 42.
+Un ancien projet doit être ouvert avec ses médias accessibles avant PACK :
+sans empreintes enregistrées, on ne peut pas valider une relocalisation.
+
+- `pack_project` appelle `project::collect` sous le verrou de la bibliothèque.
+  Les copies et les lectures de contrôle tournent ensuite sur un travailleur
+  sans ce verrou. Les événements `pack-progress` comptent les fichiers.
+  L’opération ne déplace pas le projet actif et ne modifie pas les originaux.
+- `project/portable.rs` parcourt la bibliothèque entière, les stems de
+  source et de BAKE et les cuissons des clips présents. Deux références
+  identiques partagent une copie ; deux homonymes de dossiers différents
+  gardent deux fichiers. Les noms d’affichage restent dans le projet.
+  Les données d’UNBAKE restent attachées aux clips. L’historique d’annulation,
+  les caches de travail et les modèles ne font pas partie du transfert.
+- Chaque copie est numérotée, sans réencodage. Le flux passe par un tampon
+  de 256 Kio. On compare les empreintes SHA-256 du flux et de sa relecture
+  et on contrôle l’identité et la taille des copies. Le JSON est créé en
+  dernier. Les gardes `PendingFile` utilisent une création exclusive et ne
+  retirent à l’échec que les fichiers dont elles détiennent encore l’identité.
+- **LOAD** vérifie la correspondance entre références et `mediaSha256`.
+  Seuls les chemins relatifs générés sous `Audio/` sont admis, sans jonction
+  ni lien sur le dossier audio ou ses fichiers. Toutes les empreintes sont
+  vérifiées avant de suspendre le transport ou de modifier SQLite. En cas
+  d’absence ou de différence, l’utilisateur peut désigner le dossier audio
+  lui-même. Aucune recherche par nom, aucun repli sur un chemin historique.
+  L’empreinte vérifie le contenu par rapport au projet, pas sa provenance.
+- Les chemins résolus deviennent absolus dans la session de travail.
+  La transaction reconstruit les pistes d’un PACK pour ne pas reprendre
+  les caches d’un autre `Audio/000001.wav` passé au même endroit. Le projet
+  repart avec un identifiant de brouillon local. SAVE protège le fichier
+  emballé et écrit sous un autre nom ; il référence toujours les morceaux
+  de la copie. Pour mettre à jour une copie transportable, refaire PACK.
+  Sous Windows, la bibliothèque, le nettoyage et la comparaison des chemins
+  de sauvegarde utilisent la même clé de casse et de séparateurs.
+
+## Boucles visibles et index des Draw — 2026-12-21
+
+`TimelinePanel` donne à `clipLoopTurns` le bord de la vue par rapport au
+début du clip affiché, déplacement et poignées provisoires compris. Pour
+un clip FREE, `clipSourceBeat` convertit séparément les deux bords sur
+l’horloge du projet. La marge de 256 px de `waveformWindow` couvre les
+192 px entre deux rendus. Deux pixels supplémentaires et les deux tours
+voisins protègent les arrondis lors de la présélection ; le test final
+réutilise exactement la fenêtre de la waveform.
+
+`loopTurns` calcule les indices depuis le début du motif. Les clés, les
+bords voisins et le rognage des tours incomplets ne dépendent pas du
+défilement. Un tour visible reste entier, même si une partie dépasse de
+l’écran. Les autres ne créent plus de composant `ClipWaveform`. En vue
+d’ensemble, tous les tours restent dessinés si tout le clip est visible.
+Le découpage audio Rust et la résolution des crêtes ne changent pas.
+
+`indexAutomation` sépare les points manuels des points de Draw. Chaque
+liste de volume ou de pan possède son propre index, mémorisé tant que le
+tableau source ne change pas. Les groupes trient des références aux points,
+sans modifier l’ordre enregistré. `nodesAcross` cherche par dichotomie les
+deux voisins qui fixent les pentes aux bords. Le compactage SVG existant
+ne s’applique qu’au dessin. L’édition et le moteur gardent tous les points.
+
+## Import de dossiers et analyse par lot — 2026-12-21
+
+Dans `library.rs`, `start_import` prend les clés de chemins déjà connues et
+un ticket propre à la demande. `LibraryImport::inspect` explore les dossiers
+et lit les tags et les formats sans garder le verrou de bibliothèque.
+`finish_import` reprend le verrou, vérifie le ticket puis réutilise une seule
+requête dans une transaction. `ON CONFLICT(path_key) DO NOTHING` tranche les
+doublons apparus entre-temps. La liste est relue après le commit ; les tests
+d’existence des fichiers de cette liste se font après libération du verrou.
+Le coût SQL reste lié à la taille de la bibliothèque.
+
+Changer de projet ou vider la session invalide les tickets en cours. Une
+réponse tardive ne réactive pas l’ancienne session. Dans `App.tsx`, un dépôt
+natif supplémentaire ne lance pas un import concurrent avant la mise à jour
+des boutons. La lecture reste indépendante.
+
+`run_analysis_batch` crée un `BatchAnalyzer` par lot. Il charge les deux
+modèles RTen à la première piste valide, les réutilise après une inférence
+réussie puis les libère à la fin du lot. Un échec de chargement ou d’inférence
+autorise une nouvelle tentative à la piste suivante. Snap reste indépendant.
+Les enveloppes d’attaques du repli ne sont calculées qu’en cas de besoin.
+Les deux décodages restent distincts : les échantillons d’un MP3 à fort
+niveau peuvent différer entre Rodio et Beat This. Le détecteur conserve sa
+conversion mono à 22 050 Hz et la grille reste en version 3. En développement
+seulement, Cargo optimise aussi la dépendance existante `rubato`.
+
+## Carte de tempo et suivi de lecture — 2026-12-21
+
+Dans `tempo.rs`, après tri et dédoublonnage des cibles, la construction
+avance dans les segments une seule fois. Chaque temps entier de la table
+associe ses secondes cumulées et son BPM. La table reste plafonnée à
+100 001 entrées, origine comprise. Le coût supplémentaire est de 8 octets
+par entrée pour le BPM ; les clones partagent les cibles et la table via
+`Arc`. Les secondes se cherchent par dichotomie. Les calculs de durée et
+la règle musicale restent inchangés : le tempo ne varie pas entre deux temps.
+
+`timeline::snapshot_with_tempo` fournit la carte qui a servi à projeter
+les clips libres. Le plan de rendu réutilise directement cette carte.
+`with_playback_timing` prend la carte et la fin du mix en cours dans
+`TimelinePlaybackEngine` pour le suivi à 50 ms, les sauts et la pause.
+Tant que la file joue, ces lectures ne consultent pas SQLite. Une nouvelle
+file remplace les deux valeurs ensemble. À l’arrêt ou sans file active, le
+lecteur en cache peut être périmé : on relit le projet sous le verrou de
+bibliothèque, puis on revérifie si Play a démarré entre-temps. Aucun verrou
+du moteur ni du transport n’est gardé en attendant la bibliothèque.
+
+Chaque source de mix possède son propre `TempoCursor` pour les effets.
+Entre deux temps, une comparaison de trames suffit. Autour de la frontière,
+le curseur revient à la conversion secondes → beat utilisée en accès direct,
+pour ne pas avancer ou retarder le changement d’une trame par arrondi.
+Un saut ou une nouvelle source réinitialise le curseur. Les grains WSOLA
+gardent leur position fractionnaire. Aucun changement de format de projet.
+
+## Préparation des raccords audio — 2026-12-21
+
+En lecture Rodio, `queue_cached` affecte à chaque source un `LookAhead`
+(`audio/timeline/prefetch.rs`). Le moteur partage un seul fil de préparation
+entre ses plans, distinct du fil de fermeture. Toutes les 128 trames et aux
+débuts de clips, le rendu récupère les réponses disponibles et anticipe les
+départs des 500 prochaines millisecondes. Huit occurrences au plus dans la
+fenêtre ; canaux de requêtes et de réponses bornés à huit places chacun.
+Les chemins sont partagés par `Arc<str>`. Aucun appel bloquant à la file.
+
+Le fil ouvre le fichier, positionne le décodeur au début source du clip
+(trim, tempo libre ou synchronisé) et amorce la fenêtre PCM sur 2 048 trames
+source. Au départ, la piste et la clé sidechain utilisent le même mécanisme.
+Le masque audible est lu une fois par trame ; un lecteur préparé mais muet
+au départ est écarté. Une réactivation peut ainsi repartir près du curseur.
+Un saut invalide la génération et vide la fenêtre. Chaque nouveau plan
+possède son propre canal de retour. Une réponse périmée ne peut pas être
+adoptée, même si son ouverture disque était déjà en cours.
+
+Le premier clip, la destination d’un saut ou un raccord sans lecteur prêt
+peuvent encore ouvrir un fichier directement. Le décodage en cours de clip
+reste en flux. Un échec spéculatif laisse une chance à l’ouverture normale.
+Si la lecture échoue réellement, le fil audio transmet le chemin (une alerte
+en attente par source). Le suivi du transport le remonte à React via
+`timeline-read-warning`, hors du verrou du moteur. Bounce et bake conservent
+leur vérification synchrone des erreurs. Aucun changement au rack d’effets.
+
+## Durée de vie des lecteurs de la timeline — 2026-12-21
+
+Un clip du plan de rendu correspond à une occurrence, y compris chaque
+tour d’une boucle. Le plan reste en mémoire pour permettre les sauts.
+En revanche, le décodeur, le fichier et la fenêtre PCM (`PcmWindow`)
+ne doivent pas y rester après la lecture de l’occurrence.
+
+Dans `audio/timeline.rs`, `TimelineMixSource` ajoute les clips au début
+de la trame et retire ceux qui finissent après avoir livré le canal droit.
+Il n’est pas nécessaire de demander une trame de plus : même la dernière
+occurrence rend son lecteur. Les clips qui se chevauchent restent indépendants.
+Le repositionnement réinitialise les lecteurs, les grains et l’EQ ; le retour
+sur un clip ouvre un lecteur neuf. Les queues d’effets sont indépendantes.
+
+- Lecture Rodio : le moteur crée un seul fil de fermeture avant la mise
+  en lecture et partage sa file avec les sources successives. Fin de clip,
+  saut ou remplacement du mix lui transmettent les lecteurs par `try_send`.
+  La file contient au plus huit lecteurs en attente, en plus de celui en
+  cours de fermeture. Si elle est pleine ou déconnectée, le lecteur est
+  détruit localement : pas d’attente de place ni d’accumulation sans limite,
+  mais une fermeture peut alors coûter du temps sur le fil audio.
+- Bounce et bake : le rendu hors ligne ferme directement chaque lecteur.
+  Le clip conserve l’erreur d’ouverture ou de lecture pour que
+  `check_read_errors` puisse encore refuser un export incomplet.
+
+Ces bornes concernent les lecteurs, pas le nombre de clips décrits dans
+le plan, les données graphiques ni le coût d’ouverture d’un nouveau fichier.
+
+## Navigation horizontale : cycle du glissement — 2026-12-21
+
+`TimelinePanel` garde une instance de `TimelineNavigator` par panneau.
+La barre capture le pointeur du bouton principal. Elle traite elle-même
+les mouvements et le relâchement, même hors de ses limites. Seul le
+`blur` de la fenêtre est écouté globalement, pendant le geste.
+Annulation, perte de capture ou de focus, mouvement sans bouton enfoncé
+et démontage libèrent la capture et annulent les demandes non envoyées.
+Une commande déjà transmise au moteur peut aller à son terme.
+
+L’appui demande la position immédiatement. Les mouvements sont regroupés
+par image : une seule commande de déplacement en cours, une seule cible
+en attente. Le relâchement prend sa propre coordonnée sans attendre
+l’image suivante ni répéter la dernière cible envoyée. La perte de capture
+qui suit normalement le relâchement n’efface pas cette cible. Un nouveau
+clic dans la règle ou la timeline remplace une cible encore en attente.
+`App.seekTimeline` consulte `liveTransport.read()` pour ne pas redémarrer
+l’autoplay si la commande précédente a lancé la lecture avant le rendu React.
+
+## Beatgrid Editor : réponses tardives — 2026-12-21
+
+`BeatgridRequests` associe un ticket unique à chaque requête (identifiant
+de piste, chemin et opération). Même en rouvrant le même fichier, seule
+la requête active peut appliquer son résultat, afficher son erreur ou
+libérer son indicateur. L’invalidation est locale : elle n’interrompt pas
+un décodage Rust déjà lancé et n’écrit rien dans la bibliothèque.
+
+Dans `BeatgridEditor.tsx`, Tap 1 et Snap partagent les champs de grille.
+Un nouveau Tap 1 peut remplacer un Snap en cours. Clear, saisie manuelle,
+capture de position et Restore Automatic invalident la demande précédente
+et effacent la série. Un changement de piste, de grille enregistrée ou
+la fermeture invalident aussi le ticket. Save et Reanalyze attendent
+la fin de la demande active. L’horloge source reste celle de la préécoute,
+à vitesse normale comme à demi-vitesse.
+
+Dans `App.tsx`, le chargement en pause a son propre ticket, distinct des
+écritures de grille. `loadGridPreview` vérifie la validité après le chargement
+et après la lecture du transport. Le nettoyage de l’effet libère l’interface
+même si aucune autre piste n’est ouverte. La barre d’espace ne relance
+pas une seconde préécoute pendant le chargement.
+
+## Vue d’ensemble et suivi du playhead — 2026-12-21
+
+`timelineContentLayout` et `timelineOriginPx` donnent la position du beat
+zéro dans la fenêtre. La règle et les voies ont la largeur musicale exacte,
+sans minimum CSS qui les étirerait dans la marge droite. Les waveforms et
+`visibleBeatRange` partent du même bord gauche en pixels de contenu.
+Le volume, le panoramique, leurs Draw, les filtres et les régions Mix FX
+partagent ainsi la même plage visible.
+
+Lorsque le mix tient dans la fenêtre, égalité comprise, cette origine
+vaut la moitié de la largeur restante. `paintView` déplace le trait selon
+`origine + beat de lecture × pixels par beat`, indépendamment d’un
+défilement manuel. Avancer dans cette vue fixe ne redemande pas un
+rendu React tous les 192 px. Lorsque le mix déborde, le trait reprend
+son centrage CSS et le contenu défile par `translateX`. Les changements
+de géométrie sont appliqués dans le même `useLayoutEffect` avant peinture.
+
+## Couverture des waveforms pendant le suivi — 2026-12-21
+
+`waveformWindow.ts` calcule les deux bords de la tranche à partir
+du même bloc de 256 px, dans les coordonnées du clip ou du tour de
+boucle. Pour un bloc commençant en `x`, la tranche va de `x − 256`
+à `x + ceil(largeur visible) + 512`, dans les limites du clip.
+Elle couvre ainsi toutes les positions possibles dans le bloc, plus
+256 px de chaque côté. L’ancien calcul pouvait perdre presque toute
+la marge droite en arrondissant l’origine vers la gauche.
+
+Hors extrémités, le dessin mesure au plus la largeur visible arrondie
+au pixel supérieur plus 768 px ; il ne change qu’une fois par bloc.
+Le seuil de rendu de `TimelinePanel` reste à 192 px, partagé avec les
+tests via `timelineZoom.ts`. Le niveau de détail reste celui du clip
+entier. À la fin d’un clip de largeur fractionnaire, `ClipWaveform`
+arrondit la largeur du bitmap et sa largeur CSS au même pixel supérieur ;
+le conteneur du tour masque la fraction excédentaire.
+
+## Fermeture du Clip EQ et annulation — 2026-12-21
+
+`ClipEqModal.tsx` crée une `ClipEqSession` par ouverture. Les curseurs
+et le graphique réagissent localement ; après 200 ms sans changement,
+le dernier jeu de paramètres part vers `save_clip_eq`. Une seule
+écriture peut être en vol. Les gestes suivants remplacent la valeur en
+attente plutôt que de former une file de commandes.
+
+La croix, le fond et **Close** empruntent le même chemin : lire aussi
+le gain tapé s’il est valide, arrêter le minuteur, attendre la commande
+en cours et envoyer aussitôt le réglage final s’il reste à écrire.
+Le dialogue reste ouvert pendant la confirmation. En cas d’échec,
+on peut réessayer ou abandonner uniquement la partie non enregistrée.
+Une erreur de lecture audio après validation ne défait pas l’écriture.
+
+Dans `timeline.rs`, la mise à jour SQLite et la relecture du seul champ
+`eq_settings` sont transactionnelles. Un clip absent ou un réglage illisible
+annule l’écriture. Pour cette commande, `TimelineEdit<ClipEqSettings>`
+transmet le réglage confirmé dans `snapshot`, sans clips ni waveforms.
+En lecture, `edit_with_playback` actualise toujours le plan audio et signale
+un éventuel arrêt dans la même réponse. En pause, aucune reconstruction
+du plan n’est nécessaire. `App.tsx` applique le réglage à la
+timeline courante à la fermeture. Aucune relecture systématique et
+aucun rendu complet de la timeline à chaque mouvement. Une relecture
+d’arrière-plan commencée avant une écriture confirmée est renouvelée
+si sa réponse arrive trop tard. L’historique compare l’EQ final à
+celui de l’ouverture : une seule étape Undo si différent, sinon aucune.
+
+## Saut volontaire et mémoire des effets — 2026-12-21
+
+Dans `audio/timeline.rs`, `seek_if_current` signale un saut volontaire
+à la source en file par un indicateur à usage unique (`jump_requested`).
+`TimelineMixSource::try_seek` vide alors les retours partagés **avant**
+le premier échantillon de destination, sans attendre le retour de Rodio.
+Si aucune source ne peut recevoir le saut (préécoute, plan périmé ou
+file terminée), le moteur vide lui-même ces retours.
+
+Le repositionnement réinitialise la mémoire des EQ, des filtres, de la
+coloration du master, des envois et du bitcrusher. Le filtre part de la
+valeur automatisée à destination. Dès la première image stéréo, les
+envois enregistrés, les pads encore tenus et la gomme s’appliquent
+normalement. Relâcher un pad ou reconstruire le mix après une édition
+en lecture ne déclenche pas le signal de saut : les traînes restent audibles.
+
+Dans `lib.rs`, `replace_timeline_session` suspend la sortie et empêche
+une reprise pendant l’ouverture ou l’effacement d’une session. Après
+réussite seulement, `discard_mix` abandonne la source en cache et son
+rack, même à fréquence identique. Le moteur et `App.tsx` remettent
+alors le transport à zéro.
+
+## Silence entre deux nœuds de volume — 2026-12-21
+
+La valeur SQL `NULL` représente −∞ dB (`None` en Rust). Entre deux
+nœuds à −∞, `timeline::volume_segment_db` renvoie `None` sur tout le
+segment : le gain de la voie et le trim après BAKE valent exactement zéro.
+Une valeur numérique de −60 dB reste un gain de 0,001 en lecture normale.
+Avec une seule borne à −∞, le fondu garde sa pente en dB vers −60 dB
+et atteint zéro sur le nœud. Les fondus entre niveaux finis ne changent pas.
+
+Le moteur de lecture, le bounce, les points ajoutés ou déplacés lors
+d’une insertion et les bornes de découpe d’un BAKE utilisent le même
+calcul. Les règles d’arrondi de l’éditeur sont inchangées. À gain nul,
+Crush mémorise tout de suite le silence pour ne pas prolonger un ancien
+échantillon dans la voie et ses départs. Les retours d’effets déjà
+alimentés continuent de décroître. Le dither du WAV 16 bits reste actif.
+Aucune migration ni réécriture des fichiers audio existants.
+
+## Édition en lecture : silence, arrêt et historique — 2026-12-21
+
+Dans `timeline::render_plan`, un clip muet contribue à la carte de tempo
+et à la durée, mais sa source n’est pas requise pour jouer. Une timeline
+non vide dont tous les clips sont muets donne un plan sans voix, de durée
+positive. Le lecteur peut y démarrer, avancer et se repositionner. Il
+utilise alors des retours d’effets vierges pour éviter qu’un ancien écho
+survive à la coupure. Le bounce exige toujours un clip non muet. Retirer
+le dernier clip, au contraire, arrête la lecture au beat zéro.
+
+Les commandes d’édition de la timeline, y compris Undo/Redo, retournent
+`TimelineEdit` : l’état enregistré (`snapshot`), le transport s’il a changé
+et une éventuelle erreur de lecture (`playbackError`). Ces deux dernières
+valeurs ne sont ni enregistrées dans le projet ni empilées dans l’historique.
+Une commande rejetée avant l’écriture ne consomme aucun niveau d’annulation.
+
+`edit_timeline` et Play prennent les verrous dans le même ordre :
+bibliothèque, moteur, transport. La lecture audio par échantillon n’en
+dépend pas. Le lecteur convertit la position en beats avec la carte du
+mix en cours, puis retrouve ce beat dans le nouveau plan. Si le plan ou
+la remise en lecture échoue après écriture, le moteur abandonne la file,
+le cache et les retours, et le transport se met en pause dans les limites
+du projet. L’interface affiche la modification et l’erreur ensemble.
+Mute/Solo des voies, COMP et LIMIT passent par `edit_mix_control` :
+leurs atomiques ne demandent pas de reconstruire le mix.
+
+Une interrogation périodique du transport n’est appliquée que si son
+instantané de départ est encore courant. Une ancienne réponse ne peut
+donc pas relancer l’indicateur Play après l’arrêt du lecteur.
+
+## Reprise après édition des Mix FX — 2026-12-21
+
+Dans `audio/timeline.rs`, le moteur prépare les courbes et compare le
+cache à partir de la même liste, `effect_curves`. La signature contient
+une empreinte du mix et quatre empreintes distinctes : reverb, flanger,
+bitcrush, delay. Chacune tient compte du nombre de points, de leur ordre,
+de la voie, du beat et de la valeur. L’identifiant SQLite ne produit pas
+de son : recréer les mêmes points avec d’autres identifiants ne suffit
+pas à invalider le cache.
+
+À chaque Play, `update_cache` vérifie cette signature et la fréquence de
+sortie. Une reprise sans modification réutilise la source préparée. Une
+édition en pause, y compris par Undo/Redo, prend effet à la reprise.
+Le calcul de la signature ne se fait ni par échantillon ni à chaque
+appui sur un pad. Les masques des touches et de la gomme, Mute/Solo et
+les interrupteurs master restent partagés avec la source en lecture.
+
+La mémoire des effets est partagée par famille entre toutes les voies.
+Après une édition en pause, la reprise vide le retour de la famille
+modifiée, sans couper ceux des autres familles. Modifier Crush vide
+les trois retours : cet insert est en amont de tous les départs. Le
+moteur ne rejoue pas le passé pour reconstituer les queues. Pendant la
+lecture, écrire une passe au relâchement conserve les queues en cours ;
+un déplacement volontaire de la tête de lecture les vide toutes.
+Aucun changement de schéma ni du format de projet.
+
+## Sidechain : routage par clip — 2026-12-21
+
+À chaque image stéréo, `audio/timeline.rs::render_frame` relève les rôles
+des clips actifs après Mute/Solo. Les clips muets sont déjà absents du plan.
+La clé joue normalement tant qu’aucun clip Duck n’est actif sur une voie
+audible. Pendant le recouvrement, elle alimente uniquement le détecteur ;
+un receveur dont le fichier est silencieux reste un receveur. Le filtre et
+le bitcrush de la clé continuent d’avancer sans envoyer de résidu au mix.
+
+La clé est lue une fois par canal. Son niveau et son panoramique pilotent
+la profondeur d’une même enveloppe pour les deux canaux et tous les clips
+Duck. Le détecteur est remis à zéro hors recouvrement et se règle sur le
+tempo dès la première image active, même entre deux rafraîchissements.
+Aucune allocation ni lecture supplémentaire du fichier clé dans cette étape.
+
+La réduction s’applique à la contribution de la voie après le bitcrush,
+avant la somme sèche et les départs de reverb, flanger et delay. Exception :
+si le raccord toléré sur une même voie juxtapose brièvement deux rôles,
+seul le clip Duck est atténué avant leur addition et les inserts communs.
+Les retours déjà en cours ne repassent pas par le Duck. Les traitements
+master restent communs : le compresseur et le limiteur peuvent toujours
+réagir à la somme. Lecture et bounce utilisent le même moteur.
+
+## Split : Mute, sidechain et tempo — 2026-12-21
+
+Dans `timeline::split_timeline_clip`, la moitié gauche conserve son
+identifiant. La droite est créée par `INSERT … SELECT` avant le rognage
+de la gauche, dans la même transaction. Elle hérite du Mute du clip
+(`muted`), de l’EQ, du stem et du rôle Duck. Les deux Mute sont ensuite
+indépendants. La clé de sidechain est exclusive et reste à gauche. Ni le
+Mute ni le Solo de la voie ne sont copiés dans les clips. Le plan audio
+omet les clips muets mais les compte pour la durée et la carte de tempo.
+
+Avant la coupe, le moteur lit la carte de tempo. Le marqueur actif reste
+sur la moitié qui le contient, à droite s’il tombe sur la coupe. L’autre
+moitié reçoit un marqueur sur la courbe existante, au beat de coupe ou
+au beat entier libre le plus proche dans cette moitié. En l’absence de
+beat libre, le raccord conserve le BPM de la courbe. Si ce BPM est déjà
+celui de la source, la cible reste implicite. Le BPM de la bibliothèque
+ne change pas. Cette nouvelle cible est indépendante : ce n’est pas un
+lien permanent avec les deux marqueurs qui définissaient la rampe.
+
+À beat égal, la carte donne priorité à l’identifiant de clip le plus
+récent. Une cible déjà masquée par une autre piste reste donc attachée
+à l’identifiant d’origine pour ne pas redevenir prioritaire. Les clips
+FREE restent exclus de la carte. La transaction valide la disposition
+avant publication. Undo/Redo et les projets réutilisent les colonnes
+existantes, sans migration.
+
+## UNBAKE : périmètre de restauration et Draw — 2026-12-21
+
+**Audio et édition.** Le WAV peut inclure jusqu’à huit secondes de marge
+source à chaque extrémité. Dans `timeline/bake_automation.rs`, seule la
+partie visible de la voie est sauvegardée et remise au repos. UNBAKE
+intersecte cette plage avec le clip actuel et vérifie les voisins sur
+la même voie avant de remplacer volume, pan et filtre. Les éditions
+postérieures dans la partie restaurée sont remplacées, celles faites en
+dehors restent en place. Une copie sans automation conserve sa plage vide.
+
+**Draw.** Les listes historiques de valeurs de `clip_bakes.removed` ne
+changent pas. Le champ optionnel `draws` enregistre le type, la forme,
+la période, les bornes et les beats des points de chaque groupe. Les
+positions sont translatées avec le clip. Les identifiants SQL sont locaux :
+la restauration en crée de nouveaux et rattache les points par type et beat,
+jamais par simple inclusion dans le rectangle du Draw. Un point manuel
+intercalé reste manuel. Un trait traversant la zone remplacée est scindé :
+les portions conservées ont chacune leur propre cible pour Delete Draw.
+Leurs points gardent leurs identifiants, positions et valeurs.
+
+**Coupe.** Les deux clips partagent le WAV mais pas la plage à restaurer.
+La moitié gauche exclut le beat de coupe (`exclusiveEnd`), la droite
+l’inclut. Dans les données actives et sauvegardées, des points de raccord
+préservent la valeur de la courbe à la coupe et une image à 44,1 kHz
+avant celle-ci, sans remplacer un point existant. L’interpolation tient
+compte de la carte de tempo. Cela évite qu’une rampe de gain ou de pan se
+prolonge dans la moitié restée cuite. Pour un filtre à tension non nulle,
+la subdivision n’est pas une garantie d’identité de la courbe entière.
+
+**Compatibilité.** Aucun changement de schéma. Les projets et l’historique
+transportent le JSON existant. Les anciens BAKE restent lisibles et leur
+plage est limitée au clip actuel, mais les liens Draw absents ne peuvent
+pas être déduits des valeurs. L’écriture des groupes, des points et de
+l’état du clip reste dans une transaction SQLite, validée après relecture.
+
+## BAKE : niveau, panoramique et EQ — 2026-12-21
+
+**Prélèvement.** `timeline::bake_inputs` prépare un seul clip à son tempo
+source. Le rendu contient le signal choisi (morceau ou stem), l’EQ du clip,
+le filtre, le volume et le panoramique de la voie. Le changement de tempo
+du projet, le sidechain, les effets joués et le bus master restent en aval.
+Les modifications de tempo ultérieures ne sont pas imprimées dans le WAV.
+
+**Fichier de travail.** `audio::bounce::render_bake` lit la même source que le
+transport, à partir de la première image du clip. Le WAV stéréo 44,1 kHz
+est écrit en flottant 32 bits, sans normalisation, dither, limiteur ni borne
+du moniteur. Le fichier peut donc dépasser 0 dBFS avant le master. Il coûte
+8 octets par image au lieu de 4 ; la limite RIFF reste de 4 Gio. Création
+exclusive par `PendingWav`, vérification de la longueur et du décodeur,
+puis publication sous les protections du point 08. Les exports WAV 16 bits
+et MP3 ne changent pas.
+
+**Retour dans le mix.** Les nouveaux BAKE portent un objet optionnel
+`printed` dans le JSON `clip_bakes.removed` : EQ original et décalage
+source non arrondi en millisecondes. Le clip repart sans EQ actif.
+`printed_stereo` suit le média effectivement lu (WAV ou stem issu du WAV),
+y compris sur les répétitions et dans la signature du cache de lecture.
+Un ancien BAKE sans cet objet garde sa loi de lecture. Si le WAV manque,
+la source de secours n’est pas traitée comme un signal déjà imprimé.
+
+- La ligne reste à −4 dB pour ne pas imposer une rampe de 4 dB à un clip
+  brut qui partage le même nœud. Sur le signal imprimé, seul l’écart au
+  repos agit : −4 dB affichés → gain unitaire ; −6 → −2 dB ; −∞ → silence.
+- Le panoramique ordinaire à puissance constante reste celui des sources
+  brutes. Après impression, une balance stéréo laisse les deux canaux à
+  l’unité au centre et atténue le côté opposé selon un quart de cosinus.
+  Les deux canaux utilisent les mêmes commandes calculées une fois par image.
+- UNBAKE récupère l’EQ original, même si aucun EQ n’était présent. Les
+  réglages ajoutés sur le rendu sont remplacés. Une copie hérite de l’EQ
+  enfoui et du décalage, sans récupérer l’automation de la voie d’origine.
+  Undo/Redo et les projets conservent le JSON, sans migration du schéma.
+
+Les comparaisons de `audio/bake_tests.rs` portent sur les échantillons
+des deux canaux. Elles ne garantissent pas l’identité de tous les signaux
+après étirement : appliquer un filtre avant et après un changement de
+tempo n’est pas mathématiquement équivalent. Pour les groupes Draw et la
+marge lors d’UNBAKE, voir la section précédente (audit 10).
+
+## Analyse et rendus asynchrones — 2026-12-21
+
+### Garder le dernier résultat utilisable
+
+- « Analyzing » est un état de la fenêtre, jamais une promesse écrite en
+  base. À l’ouverture, une ancienne mention laissée par une interruption
+  redevient « analyzed » si une grille existe, sinon « not_analyzed ».
+- Dans `library.rs`, `save_analysis` remplace les temps, la waveform et les
+  valeurs automatiques dans une même transaction. Pour un morceau placé,
+  `validate_clip_layout` vérifie la géométrie avec la grille effective de
+  session. Un chevauchement, un clip devenu illisible ou un échec d’écriture
+  annule le remplacement. Ni la correction manuelle ni la grille figée du
+  projet ne sont remplacées par l’analyse.
+- `analysis_version` reste celle de la dernière réussite. En cas d’échec,
+  une transaction distincte note `analysis_error` et la version tentée dans
+  `analysis_failures` (table additive, SQLite 42). Une réussite les efface.
+  `lastAttemptVersion` évite les relances en boucle au démarrage. Une mise à
+  niveau interrompue avant publication reste éligible ; une tentative échouée
+  peut être relancée manuellement. Aucun changement de format de projet.
+
+### À qui appartient le résultat ?
+
+- `jobs.rs` garde dans `temp.pending_jobs` un ticket par opération et par
+  identifiant. Le dernier émis l’emporte. Les suppressions et révisions
+  de piste ou de clip invalident les tickets concernés, même en cas de
+  réutilisation d’un ID. Ouverture, changement de projet à la sauvegarde
+  et restauration de l’historique les invalident dans leur transaction.
+  En cas de rollback, les tickets précédents restent valables. Aucun ne
+  survit à la fermeture de la connexion.
+- Les lots réservent leurs tickets avant de lancer le travailleur. Pour
+  chaque fichier, le calcul vérifie l’identité physique, la longueur et
+  la date de modification entre le début de la lecture et la publication.
+  Ce n’est pas une empreinte du contenu. Un résultat périmé est ignoré,
+  même en cas d’erreur. Le remplissage des waveforms ne remplace pas une
+  waveform déjà enregistrée.
+- Analyse et préparation des waveforms se partagent un verrou de décodage
+  par fichier sur des travailleurs bloquants. Ni le verrou de bibliothèque
+  ni celui du moteur audio ne sont détenus pendant ce décodage. Invalider
+  un travail empêche sa publication, sans interrompre le décodeur en cours.
+- BAKE recalcule ses entrées avant publication : clip, source réellement
+  rendue, portion utilisée, EQ, volume, panoramique, filtres et automation à
+  retirer. L’insertion du rendu et le retrait de l’automation sont atomiques.
+  Si la validation échoue, `PendingWav` tente de retirer uniquement son propre
+  WAV non publié. Le traitement sonore de BAKE ne change pas ici.
+- Dans `App.tsx`, les événements d’analyse portent l’identifiant du lot et
+  ne remplacent qu’une ligne de même ID et de même chemin. Un changement
+  de session rend caducs les retours de l’ancien lot. Les raccourcis
+  d’historique respectent les éditions en attente et le lot actif.
+
+## Grille de projet et analyse locale — 2026-12-21
+
+Le fichier `.mixcanvas` contient déjà l’analyse, les corrections manuelles
+et la durée. Les formats 2 et 3 restent inchangés. Les tempos sont en BPM ;
+`durationMs`, `firstBeatMs` et `manualFirstBeatMs` sont en millisecondes.
+Les trims restent en beats source, les ancres en beats projet. Une cible de
+tempo est indépendante du BPM source.
+
+Le schéma SQLite 42 ajoute `project_grids`, une ligne par grille complète
+de la session enregistrée. La migration 41 → 42 crée la table vide sans
+réinterpréter le mix en cours. Les anciennes versions limitées au schéma 41
+ne peuvent pas ouvrir la base migrée. Conserver une copie de `MixCanvas Files`
+avant le premier lancement pour permettre un retour arrière.
+
+- `project::apply` remplace les grilles de session dans la transaction
+  d’ouverture, même pour un chemin déjà connu. Il garde l’analyse locale
+  de ce morceau dans `library_tracks`. Les corrections manuelles du fichier
+  restent prioritaires. Une piste sans grille complète reste analysable.
+- `library.rs` installe par connexion la vue `session_tracks`. Le calcul des
+  positions, le transport, le bounce, les éditions de clips, la liste des
+  morceaux et `project::collect` lisent les mêmes valeurs. Une réanalyse
+  locale, même après redémarrage, ne remplace pas la grille enregistrée.
+  La vue expose séparément le résultat local au Beatgrid Editor.
+- **Restore Automatic** charge les valeurs locales dans les champs. **Save**
+  valide le choix pour la session, sans changer la durée source. Enregistrer
+  les mêmes valeurs à la main a le même effet. La validation géométrique
+  reste dans la transaction de `with_grid_edit`. Le fichier sur disque
+  n’est modifié que par une sauvegarde de projet.
+- `media::MediaProject::save` appelle `project::pin_new_grids` pour les
+  nouveaux morceaux, y compris lors d’une sauvegarde au même chemin. La
+  transaction de publication protège à la fois les chemins et ces grilles.
+- À l’ouverture, les valeurs de grille des clips et leurs cibles sont
+  contrôlées avant validation SQL. `timeline::validate_clip_layout` vérifie
+  les bornes et les chevauchements. Les trims qui ne laissent plus d’audio
+  sur un clip analysé sont refusés. Le snapshot vérifié est retourné à
+  l’interface ; un échec annule aussi les changements d’historique.
+
+## Sauvegarde du projet et des WAV — 2026-12-21
+
+`save_project` et `load_project` prennent les verrous bibliothèque puis médias
+dans cet ordre. Après suspension du transport pour un changement de dossier,
+la sauvegarde vérifie que le projet de départ est toujours actif. Son identité
+ne change qu’au retour réussi de `MediaProject::save`. Le chemin de sortie doit
+se terminer par `.mixcanvas` pour ne pas écrire le JSON à la place d’un WAV.
+
+Dans `media.rs`, `relocate_project_media` lit, dans une transaction SQLite,
+les chemins des stems et des BAKE, actifs ou gardés pour Undo/Redo. Au même
+chemin, il vérifie les rendus sans les recopier. Pour un nouveau projet, il
+copie chaque chemin source distinct dans le nouveau dossier, même depuis
+Scratch ou un ancien brouillon. Les morceaux de la Library ne sont pas
+embarqués. L’historique reste propre à la session : il suit les rendus lors du
+Save As mais ne fait pas partie du JSON.
+
+La garde `PendingWav`, commune avec `audio/stems.rs`, crée le fichier en
+exclusivité. La copie est synchronisée et contrôlée par taille et identité,
+sans décoder ou réencoder l’audio. Toute collision bloque l’opération. Les
+lignes SQL sont mises à jour puis relues avant que `project::write_to` ne
+sérialise les chemins provisoires et remplace le projet par renommage.
+
+- Avant le renommage, toute erreur annule les changements SQL. Les gardes
+  tentent d’effacer seulement les copies qu’elles possèdent encore.
+- Après le renommage, le fichier publié possède ses WAV. Si le COMMIT
+  échoue, les deux jeux de médias sont conservés et l’erreur invite à rouvrir
+  le fichier indiqué. Le système de fichiers et SQLite ne forment pas une
+  transaction unique. Un arrêt brutal peut laisser des copies inutilisées.
+- Après succès des deux écritures, seuls les WAV transférés depuis le
+  brouillon privé courant et encore identifiables sont candidats au retrait.
+  Un chemin encore utilisé, par exemple comme morceau importé, reste en place.
+  Aucun autre projet ni ancien brouillon n’est nettoyé. La première sauvegarde
+  demande donc temporairement la place nécessaire aux copies.
+
+## Remove Track et historique — 2026-12-20
+
+Le menu de Library désactive le retrait si la timeline contient le morceau,
+même muet. La commande `remove_library_track` reçoit l’identifiant et le
+chemin vus par l’utilisateur. Dans `LibraryStore::remove_track`, le
+`DELETE` exige que les deux correspondent et qu’aucun clip n’utilise le
+morceau. Cette condition évite la cascade SQLite, y compris si la timeline
+change après l’ouverture du menu. Le retrait, l’invalidation des révisions
+temporaires de ce morceau et la lecture de la nouvelle liste sont dans la
+même transaction. Un réimport ne réactive pas les anciennes révisions.
+
+Les piles contiennent des états complets. Dans chaque sens, la première
+entrée qui dépend du morceau retiré et celles au-delà deviennent inaccessibles :
+les sauter serait annuler plusieurs gestes d’un coup. L’interface annonce
+le nombre total avant confirmation et ne coupe ces branches qu’après succès.
+Les états encore accessibles et les autres médias référencés sont conservés.
+Sans entrée concernée, le retrait ne change pas les piles.
+
+`UndoRedoHistory.restore` consulte la cible sans la retirer avant la réponse
+de Rust. Un échec de transaction ne consomme donc aucun geste. Si seule la
+reprise audio échoue après validation, `restore_timeline_snapshot` renvoie
+l’état validé avec une erreur de lecture distincte. Les piles suivent cet état.
+L’interface évite de lancer un retrait ou une restauration pendant une édition
+de la timeline en cours. Le format des projets et le schéma restent inchangés.
+
+## Undo / Redo : retrouver le bon rendu — 2026-12-20
+
+Le numéro d’un clip SQLite peut resservir. Pour la durée de la session,
+`media_history.rs` donne une identité à chaque insertion et conserve dans
+des tables SQLite temporaires les révisions de ses médias. Le champ
+`mediaRevision` de chaque clip est la clé opaque que les piles JavaScript
+conservent, même quand elles retirent `waveform`. Il n’est pas écrit dans le
+projet. Ni le format des fichiers ni le schéma persistant ne changent.
+
+Un changement dans `clip_bakes` ou `clip_stems` invalide la révision active.
+Au prochain instantané, SQLite enregistre les chemins, les décalages source,
+l’origine brute/cuite, les crêtes binaires et l’automation retirée par BAKE.
+Les réglages sans changement de média partagent la révision. Les nouveaux
+WAV de BAKE portent un UUID ; Undo ne copie ni ne recalcule l’audio.
+
+`restore_snapshot` vérifie la révision, le numéro de clip, le morceau et son
+chemin source. Dans la transaction de la timeline, il restitue exactement
+les médias de la révision cible, y compris une absence de BAKE ou de stems.
+L’automation enfouie est déjà à la bonne position : pas de seconde translation.
+Une référence inconnue ou incompatible annule la transaction. La validation
+renvoie l’état relu, avec les waveforms, avant de valider les écritures.
+
+Les chemins historiques participent à la protection du bounce et du nettoyage,
+ainsi qu’au transfert des médias lors d’une sauvegarde. Une branche abandonnée
+ou la limite de 50 gestes libère les références écartées si elles ne sont plus
+dans les piles ou la timeline. Seules les données temporaires sont retirées :
+un projet fermé peut encore avoir besoin du WAV. Ouvrir un projet ou vider
+la bibliothèque réinitialise l’historique ; vider la timeline seule reste
+annulable. À la fermeture, les révisions sont relâchées avant le nettoyage
+habituel du brouillon privé.
+
+## VOX / MUS : une paire par rendu — 2026-12-20
+
+Le numéro de clip SQLite peut resservir. Dans `audio/stems.rs`, VOX et MUS
+partagent désormais un UUID de rendu dans leurs noms :
+`clip-<id>[-baked]-<UUID> [vocals].wav` et son pendant `[instrumental]`.
+Chaque WAV est créé exclusivement, écrit et synchronisé sur disque. Aucun
+ancien fichier n’est renommé ou remplacé. Une sauvegarde ou un autre clip
+peut encore le désigner. Les anciens noms restent lisibles.
+
+`stem_job.rs` prépare le travail sous le verrou de la bibliothèque, puis
+le libère pendant le calcul. Un ticket temporaire SQLite par clip est
+invalidé par sa suppression, une nouvelle demande ou un changement de
+morceau, de rognage ou de voix. Ce ticket distingue même deux insertions
+identiques avec le même numéro. À la fin, le programme compare le dossier
+du projet, le morceau, la fenêtre source ou l’origine BAKE et le fichier
+d’entrée (chemin, identité sur disque, taille et date de modification).
+Un BAKE absent n’est pas remplacé silencieusement par la source brute.
+
+Le premier clic envoie `separate_clip_stems(clipId, stem)` une seule fois.
+Après contrôle de l’identité et de la longueur des deux WAV, une transaction
+SQLite associe les deux chemins, leurs formes d’onde, le décalage et la voix
+choisie. Les fichiers ne sont conservés et la progression ne passe à 100 %
+qu’après validation. En cas d’erreur avant validation, les gardes tentent de
+retirer uniquement les nouveaux fichiers du rendu. Un arrêt brutal peut
+laisser des WAV non référencés, mais ne réécrit pas ceux de l’ancien mix.
+Les bascules sans calcul gardent `set_timeline_clip_stem`.
+Pas de migration de la bibliothèque ni de changement du format de projet.
+
+## Médias des projets et nettoyage des brouillons — 2026-12-20
+
+Le nom du fichier n’est plus le nom du dossier de médias. Sous `MixCanvas Files`,
+une session de travail démarre dans `.draft-<UUID>` (créé au premier rendu).
+La première sauvegarde attribue un dossier `Project-<UUID>` indépendant du
+titre. Le champ JSON facultatif `mediaId` conserve cette identité à la
+réouverture ; il accepte un UUID, pas un chemin de dossier. Enregistrer de
+nouveau au même chemin conserve l’identité. « Enregistrer sous » vers un
+autre chemin en attribue une nouvelle, même si le nom est identique.
+Le format du projet reste 2 ou 3 selon les options de tempo, sans migration SQLite.
+
+Pour les sauvegardes sans `mediaId`, les chemins existants restent la référence :
+pas de déplacement ni de suppression lors du chargement. Les nouveaux rendus
+ont leur propre dossier, dont l’identifiant sera inscrit à la sauvegarde.
+Un vieux projet peut donc toujours avoir besoin de `Scratch/stems`,
+`Scratch/bakes` ou d’un dossier nommé d’après son ancien titre. Conserver tout
+`MixCanvas Files`, y compris les dossiers cachés, en plus des projets et sources.
+
+À la fermeture, `media::sweep_orphans` ne visite que le brouillon actif de
+cette exécution, jamais un projet ouvert ou sauvegardé, un ancien brouillon
+ou `Scratch`. Il écarte les répertoires liés ou redirigés et ne cible que les
+fichiers réguliers `clip-*.wav` dans `stems` et `bakes`. La bibliothèque et
+les références des clips sont vérifiées avant toute suppression. En cas de
+doute, les fichiers restent en place. Le cache de normalisation reste géré
+séparément par le bounce. Une fermeture interrompue ou un changement de projet
+peut donc laisser des médias non utilisés sur disque.
+
+## Bounce WAV/MP3 : protection des sources — 2026-12-20
+
+La commande `bounce_mix` prépare le plan et la liste des chemins protégés sous
+le même verrou SQLite, puis le libère avant les accès aux fichiers. Cette liste
+couvre la bibliothèque, les stems et les BAKE actifs ou conservés pour Undo.
+Dans `audio/bounce_output.rs`, le contrôle des noms couvre aussi une source
+momentanément absente. Si la destination existe, `same-file` compare les
+identités sur disque (liens physiques inclus), sans garder toute la bibliothèque
+ouverte. Un lien symbolique en destination est refusé. Le contrôle du dossier
+parent résolu réserve Scratch et les dossiers stems/bakes des projets, y
+compris ceux qui ne sont plus ouverts. Le BAKE interne peut écrire dans son
+dossier mais suit le même contrôle des entrées audio et la même publication.
+
+Le rendu écrit dans un voisin exclusif `.bounce-tmp`. Les deux formats
+terminent l’encodage, le WAV finalise son en-tête, les tampons sont vidés
+puis le fichier est synchronisé et fermé. L’identité de la destination est
+revérifiée avant le renommage, sans effacement préalable de l’ancien export.
+Le 100 % suit le renommage. Prévoir l’espace du nouvel export à côté de
+l’ancien et, si la normalisation est activée, celui du cache PCM séparé.
+Les temporaires sont nettoyés à la sortie normale ou sur erreur gérée.
+
+Le moteur de lecture conserve son repli silencieux en direct. Le bounce vérifie
+les erreurs d’ouverture différée, de positionnement requis et de trame
+incomplète après la lecture, dès la première passe en mode normalisé.
+Une fin de flux ordinaire, y compris lors de l’interpolation, reste normale ;
+les erreurs que Rodio masque comme une fin de flux ne sont pas distinguables.
+La vérification finale détecte un remplacement du fichier, pas une modification
+en place du même fichier. Ce mécanisme ne verrouille pas les autres applications.
+
 ## Recherche dans la timeline — 1.9.5 (2026-11-17)
 
 Une loupe discrète complète la colonne Undo/Redo et reste disponible à la largeur
@@ -120,7 +922,7 @@ Ce document vivant décrit la mécanique sous le capot de MixCanvas : les respon
 
 Il ne sert pas à décrire l'apparence de l'interface ni à imposer prématurément un langage ou un framework. Toute décision qui modifie le fonctionnement interne doit être reflétée ici. Chaque modification matérielle du projet doit également être inscrite dans le journal de développement le jour où elle est faite. Jusqu'à la 1.0 ce journal est `prereleasechangelog.md`, qui reste sur la machine de l'auteur : il consigne des décisions au jour le jour, utiles pour reprendre le contexte et sans intérêt pour qui clone le programme.
 
-Dernière mise à jour : 2026-10-17
+Dernière mise à jour : 2026-12-18
 
 ## Vision du produit
 
@@ -175,12 +977,15 @@ L'évolution prévue du produit comprend des effets maison simples, notamment un
 
 Le premier de ces modules est en place : un limiteur master occupe la fin du bus, à l'endroit où la sortie était auparavant simplement écrêtée. Sa réduction de gain est stéréo-liée, dérivée du pic de la trame plutôt que de chaque canal séparément, afin qu'une limitation ne puisse jamais déplacer l'image stéréo. La borne physique subsiste après le limiteur, en dernier recours pour le bref dépassement qu'une attaque finie ne rattrape pas. Son activation suit le même mécanisme que Mute et Solo — un atomique partagé avec la source déjà en file — donc elle est audible immédiatement sans reconstruire le plan.
 
-Les deux points de mesure du bus master sont distincts et le restent :
+### Mesure du master — 2026-12-21
 
-- les aiguilles du VU observent le master **après** le compresseur et sa teinte, mais **avant** le limiteur. Le compresseur et la teinte façonnent le mix et appartiennent à son son, donc le VU en montre le résultat; le limiteur est une protection, donc l'aiguille reste en amont de lui;
-- le témoin `OL` est mesuré **après** le limiteur et avant la borne physique. Il ne s'allume donc que lorsque la borne a effectivement dû rogner le signal, autrement dit sur un écrêtage réellement subi. Limiteur activé, il reste éteint sauf si un transitoire devance l'attaque; limiteur contourné, il signale chaque crête écrêtée comme auparavant.
+En lecture, `TimelineMixSource::finish_master_frame` distingue trois informations :
 
-Un témoin qui s'allumerait sur un dépassement déjà absorbé n'indiquerait pas un défaut du son produit, seulement un niveau élevé — c'est le rôle du VU.
+- **L/R** : les deux enveloppes suivent les échantillons de sortie après le gain stéréo de `LIMIT` et la borne de sécurité ±0,98. Une seule lecture de la génération de réinitialisation suffit par trame stéréo.
+- **GR** (ambre) : le gain déjà calculé par le limiteur est inférieur à 0,999 (environ 0,009 dB de réduction). Ce seuil écarte le résidu d’arrondi en fin de relâchement. Le témoin reste visible 200 ms après le retour au-dessus du seuil et s’éteint dès le contournement de `LIMIT`.
+- **OL** (rouge) : le signal après limitation, juste avant la borne, dépasse 0,981 en valeur absolue (marge de 0,001 contre les arrondis), ou un échantillon non fini a dû être neutralisé. Maintien : 750 ms. Une attaque de 2 ms laisse parfois passer une crête : GR et OL peuvent alors s’allumer ensemble.
+
+Les deux voyants partagent l’octet atomique existant (bit 0 : OL, bit 1 : GR). Le transport transmet `meterReduction` avec `meterOverload` et les niveaux, sans appel supplémentaire. En pause, les valeurs publiées restent nulles. `StereoVuMeter` actualise son affichage uniquement lorsqu’un segment ou un voyant change. Aucun nouveau traitement du signal ni changement du mastering de bounce.
 
 Le second module est un compresseur de collage placé avant le limiteur, avec un caractère fixe plutôt que des réglages exposés : un seul bouton doit donner un résultat utilisable. Seuil à −12 dBFS, rapport 2:1, genou doux de 6 dB, attaque de 10 ms, retombée de 120 ms et makeup de +2 dB. Les pistes reposant à −4 dB, une passe dense somme quelques décibels sous la pleine échelle : le compresseur travaille donc sur la moitié forte du matériel et laisse les passages calmes tranquilles. L'attaque n'est délibérément pas plus rapide, afin que le transitoire du kick passe intact.
 
@@ -206,7 +1011,7 @@ L'ensemble tourne en permanence afin que l'état des filtres reste chaud; un fon
 
 Le rapport 2:1 est calculé sans logarithme sur le thread temps réel : à ce rapport, la sortie compressée vaut `sqrt(seuil × pic)`, donc le gain se réduit à une seule racine carrée, à laquelle le genou est mêlé par un `smoothstep`.
 
-Le troisième module est la compression à entrée sidechain. Elle n'a pas d'interrupteur global : un clip porte la clé ou ne la porte pas, et cette désignation est déjà la commande — un second contrôle par-dessus n'aurait fait que dupliquer le premier. Un clip de la timeline peut être désigné comme clé; il se tait alors partout où il en recouvre d'autres et y impose son pompage, tout en jouant normalement là où il est seul. Cette dernière propriété est ce qui permet d'employer un morceau entier comme clé plutôt qu'une boucle de kick muette.
+Le troisième module est la compression à entrée sidechain. Elle n'a pas d'interrupteur global : un clip porte la clé ou ne la porte pas, et cette désignation est déjà la commande — un second contrôle par-dessus n'aurait fait que dupliquer le premier. Un clip de la timeline peut être désigné comme clé; il se tait quand il recouvre un receveur Duck actif et n’impose son pompage qu’aux receveurs. Ailleurs, il joue normalement. Cette dernière propriété est ce qui permet d'employer un morceau entier comme clé plutôt qu'une boucle de kick muette.
 
 Le détecteur écoute l'audio réel de la clé à travers un passe-bas à 150 Hz, et non la grille de temps : le pompage suit donc le rythme effectivement joué, y compris syncopé, et reste juste même si le BPM est mal estimé. Écouter au-delà du grave serait ici la même erreur que pour la détection du downbeat — les charleys d'un morceau complet déclencheraient le duck.
 
@@ -218,7 +1023,7 @@ Le seuil est de deux fois et demie l'énergie, environ 4 dB. Un kick plus faible
 
 Le tempo intervient deux fois : il minute la retombée, et il fixe une fenêtre réfractaire d'un demi-temps pendant laquelle rien ne peut redéclencher. Un kick ne peut pas être suivi d'un autre plus tôt, et cette fenêtre empêche la queue d'un kick, ou une note de basse tombant juste après, de déclencher une seconde fois. Le détecteur ne se cale volontairement pas sur les *positions* de la grille : l'effet dépendrait alors de l'exactitude de la beatgrid, et une grille fausse ferait taire de vrais kicks.
 
-La retombée est la forme même de l'effet. Elle est linéaire en décibels, obtenue en multipliant le gain par un facteur constant à chaque trame : c'est le gonflement droit que l'oreille lit comme du pompage, là où une retombée à un pôle remonterait l'essentiel du chemin d'un coup puis traînerait. Sa durée vaut neuf dixièmes d'un temps du projet, de sorte que le gain revienne à l'unité juste avant le kick suivant; ce quasi-rendez-vous est ce que l'on entend respirer. La profondeur est fixe, comme le caractère des autres modules.
+La retombée est la forme même de l'effet. Elle est linéaire en décibels, obtenue en multipliant le gain par un facteur constant à chaque trame : c'est le gonflement droit que l'oreille lit comme du pompage, là où une retombée à un pôle remonterait l'essentiel du chemin d'un coup puis traînerait. Sa durée vaut neuf dixièmes d'un temps du projet, de sorte que le gain revienne à l'unité juste avant le kick suivant; ce quasi-rendez-vous est ce que l'on entend respirer. La profondeur nominale de 15 dB est modulée par le volume et le panoramique de la clé.
 
 Une seule clé peut exister à la fois : en désigner une libère la précédente dans la même transaction, sans quoi le projet serait brièvement creusé deux fois. Contrairement aux interrupteurs master, changer de clé modifie ce qui est audible et reconstruit donc le plan de lecture au lieu de basculer un atomique.
 
@@ -277,9 +1082,9 @@ Les dépendances du projet et leurs artefacts restent sous la racine du dépôt 
 
 Ces dossiers sont exclus de Git. `pnpm-lock.yaml`, `Cargo.lock` et `rust-toolchain.toml` fixent les versions nécessaires pour reconstruire le projet sur une autre machine. Le store virtuel global de pnpm est explicitement désactivé. Les scripts racine utilisent le Corepack système avec `COREPACK_HOME` redirigé dans le dépôt : une installation globale de pnpm et une modification du `PATH` ne sont donc pas nécessaires. `scripts/dev.ps1` fixe aussi `CARGO_BUILD_JOBS=1` afin de limiter la mémoire utilisée par une reconstruction Tauri sur une machine de développement déjà chargée. Les lanceurs `.cmd` démarrent les scripts PowerShell avec une exception d'exécution limitée au processus courant, sans modifier la politique de sécurité globale de Windows.
 
-Le transport musical est la source de vérité du playhead. Les actions Play, Pause et Seek agissent d'abord sur sa position en beats; le moteur audio reçoit ensuite le seek correspondant. Les snapshots de l'interface ne réécrivent jamais le transport depuis l'horloge interne du lecteur, qui peut être momentanément imprécise autour d'un seek ou d'une pause. Le playhead reste physiquement au centre de la fenêtre tant que le contenu déborde de celle-ci; la timeline possède alors une marge virtuelle de demi-fenêtre et défile autour de lui. Dès que le projet entier tient dans la fenêtre — au zoom extérieur maximal — ce décalage cesserait d'avoir un sens et repousserait la moitié du mix hors de l'écran : le contenu est alors centré, encadré de deux marges égales, ce qui est précisément l'objet d'un zoom arrière complet.
+Le transport musical donne la position du playhead. Play, Pause et Seek agissent d'abord sur sa position en beats. En suivi détaillé, le projet défile autour du trait central. Dès que le projet entier tient dans la fenêtre, le contenu reste centré entre deux marges égales et le trait parcourt le mix selon la position réelle de lecture.
 
-Un clic de seek est converti depuis le rectangle de la règle ou de la voie réellement cliquée. Ce rectangle est déjà déplacé par le `scrollLeft` courant et déjà après la marge virtuelle : `x local / pixelsParBeat` est donc directement le beat demandé. La marge ne doit jamais être soustraite une seconde fois, sans quoi les clics d'une timeline centrée sont artificiellement ramenés vers le début du projet.
+Un clic de seek est converti depuis le rectangle de la règle ou de la voie réellement cliquée. Ce rectangle intègre déjà la marge de centrage ou la translation et la marge virtuelle : `x local / pixelsParBeat` est donc directement le beat demandé. Soustraire la marge une seconde fois ramènerait les clics vers le début du projet.
 
 La borne de zoom extérieure s'arrête volontairement un cran avant l'ajustement parfait : le projet occupe une fraction de la largeur, si bien qu'atteindre la limite se lit comme une limite plutôt que comme une commande bloquée, et que les deux extrémités du mix sont visibles d'un coup d'œil. Cela garantit un playhead continu, stable et aligné avec l'axe musical de la timeline.
 
@@ -327,11 +1132,11 @@ Le format de projet doit porter **tout** ce qu'une session contient, et c'est le
 
 Le chargement d'un projet **vide les tables d'effets sans condition**, y compris pour un fichier qui n'en porte aucune. Sans cette purge, ouvrir un projet laissait jouer les passes de la session précédente : les collections étaient indépendantes des clips et rien ne les effaçait. Le défaut se cachait derrière l'usage le plus courant — rouvrir aussitôt dans la même base, où les passes en place sont justement les bonnes.
 
-Un clip supprimé laisse ses médias en attente. `clip_stems` et `clip_bakes` tombent par cascade avec lui, et l'instantané d'annulation ne décrit que ce qui se dessine : il ne peut donc pas les reconstruire. `remove_clip` les verse d'abord dans `removed_clip_stems` et `removed_clip_bakes` — schéma 37, waveforms comprises, car un relévé de chemins rendrait le son sans le dessin — et `restore_snapshot` les reprend. Le rattachement tient au fait qu'un clip restauré conserve **son identifiant d'origine**; le `clip_id` de ces tables n'a donc pas de clé étrangère, puisqu'il désigne précisément un clip qui n'existe plus. Le cycle de vie se règle à la fermeture : l'historique vit dans l'interface et meurt avec la fenêtre, donc les tables sont vidées là, juste avant le balayage qui récupère la place. Ce balayage compte ces tables parmi les références, sans quoi il effacerait le fichier que l'annulation s'apprête à rendre.
+Les tables d’attente historiques du schéma 37 (`removed_clip_stems` et `removed_clip_bakes`) restent compatibles avec les anciennes bases. Elles ne servent plus à rattacher un média par numéro de clip ; voir « Undo / Redo : retrouver le bon rendu ».
 
-Le décuissonnage n'efface plus rien. Vérifier que plus aucun clip de la session ne désigne le fichier paraît suffisant et ne l'est pas : un `.mixcanvas` enregistré plus tôt peut encore le référencer, et le scénario tient en quatre gestes — cuire, enregistrer, décuire, rouvrir la sauvegarde. Prouver qu'un chemin est dans notre dossier ne prouve pas que plus personne n'en a besoin. La place se récupère par le balayage de fermeture, qui ne visite que `Scratch` : les médias d'un projet nommé lui sont invisibles par construction.
+UNBAKE détache le WAV sans le supprimer : une sauvegarde antérieure peut encore le désigner. Le nettoyage se limite au brouillon courant selon les règles décrites en tête de ce document.
 
-Les médias fabriqués appartiennent à des **fichiers**, pas à des lignes. Une scission et une duplication recopient le chemin d'un stem ou d'une cuisson, pas son contenu : deux clips désignent alors le même WAV. Deux défauts symétriques en découlaient. Au déménagement, `relocate_project_media` traitait les lignes une à une, si bien que la première portait le fichier et que la seconde, sa source ayant disparu, gardait un chemin vide — la première sauvegarde cassait la moitié des références. À l'inverse, `unbake_clip` rendait le chemin à effacer sans regarder qui d'autre le désignait. Le déménagement porte maintenant chaque fichier une seule fois puis réécrit toutes ses références, et le décuissonnage ne rend un fichier que lorsque plus rien ne le désigne. Une seconde garde s'y ajoute, `is_inside_media_root` : le chemin d'une cuisson traverse le fichier de projet, qui est du JSON modifiable à la main, et rien d'autre n'empêcherait un projet trafiqué de faire effacer un fichier quelconque.
+Une scission et une duplication recopient le chemin d’un stem ou d’une cuisson, pas son contenu. Lors du déplacement initial ou d’une copie, `relocate_project_media` traite chaque fichier une seule fois et réécrit les références actives qui le partagent.
 
 L'écriture d'un projet se fait à côté puis **écrase la destination par renommage**, sans la retirer d'abord. Une première version le faisait, au motif que Windows refuserait un renommage sur un fichier existant : c'est faux, `rename` s'appuie sur `MoveFileEx` avec remplacement. La suppression était donc inutile, et c'est elle qui ouvrait le trou qu'on voulait fermer — passé ce point, la dernière version valide n'existait plus nulle part, et un échec du renommage ne la rendait pas. Le temporaire porte aussi un nom unique créé en exclusivité : le dériver de la destination par `with_extension` faisait qu'enregistrer sous un nom déjà terminé par l'extension de travail visait le même fichier des deux côtés, et l'opération effaçait sa propre source. `fs::write` tronque avant de remplir, et cet intervalle coûtait la dernière version valide en cas de coupure ou de disque plein — celle-là même qu'on remplaçait. Le `sync_all` avant le renommage n'est pas décoratif : sans lui, le nom peut devenir visible avant les octets, et une coupure laisserait un fichier au bon nom et au contenu tronqué, ce qui est pire qu'un ancien perdu puisqu'il a l'air bon. Le temporaire est voisin de la destination, un renommage ne traversant pas les volumes.
 
@@ -688,7 +1493,7 @@ Le schéma 4 ajoute `project_settings` et `timeline_clips`. Le champ `anchor_bea
 - `visual_start_beat = anchor_beat - pre_roll_beats`;
 - `duration_beats = duration_ms × bpm_source / 60 000`.
 
-Les valeurs effectives corrigées de BPM et de premier beat sont utilisées. Une correction de beatgrid met donc à jour la géométrie sans réécrire les clips. La suppression d'une référence de bibliothèque supprime en cascade ses clips, mais ne touche toujours pas au MP3.
+Les valeurs effectives corrigées de BPM et de premier beat sont utilisées. Une correction de beatgrid met donc à jour la géométrie sans réécrire les clips. Le retrait individuel d'un morceau exige qu'il n'ait plus de clip dans la timeline et ne touche pas au fichier source.
 
 Le jalon 0.0.5 a d'abord validé l'édition musicale et une horloge de transport silencieuse. Une piste est exposée maintenant afin de valider la mécanique avant sa généralisation aux trois pistes prévues pour la version 0.1.
 
@@ -700,7 +1505,7 @@ L'interface desktop 0.0.5 est organisée comme un poste de travail occupant exac
 - l'éditeur de beatgrid apparaît en superposition et ne modifie pas les dimensions du poste de travail;
 - le document principal ne défile jamais; la bibliothèque possède son propre défilement vertical et la timeline son propre défilement horizontal.
 
-Le zoom de timeline accepte la molette jusqu'à 96 pixels par beat. Sa borne minimale est calculée avec `largeur_visible / longueur_totale_en_beats`, sans plancher visuel arbitraire. Le niveau de zoom maximal vers l'extérieur peut ainsi montrer tous les clips du mix, même pour un projet de plusieurs heures. Sous un pixel par beat, la grille détaillée est masquée et seuls les repères de mesure suffisamment espacés demeurent lisibles. Chaque changement d'échelle utilise le beat courant du playhead comme point d'ancrage et le replace au centre de la largeur visible, dans les limites du début et de la fin du contenu. La molette et les boutons − et + partagent exactement ce comportement.
+Le zoom de timeline va jusqu'à 96 pixels par beat. Sa borne minimale vaut le plus petit de 4 px/beat et de `0,88 × largeur_visible / longueur_totale_en_beats`, pour montrer tous les clips même dans un projet de plusieurs heures. Sous un pixel par beat, la grille détaillée est masquée et seuls les repères de mesure suffisamment espacés demeurent lisibles. Le zoom conserve le suivi centré tant que la timeline déborde et passe à une vue fixe du projet dès qu'il tient en entier.
 
 Le transport principal Play/Pause est fonctionnel depuis le 19 juillet 2026. Avant qu'un rendu audio soit chargé, son état fait autorité dans Rust et utilise une horloge monotone pour convertir le temps écoulé en beats selon le BPM du projet. Un clic sur la règle ou la piste repositionne le playhead; la barre d'espace bascule Play/Pause lorsque le focus n'est pas dans un champ ou un bouton. Le transport revient au début lorsqu'on relance après la fin et se met automatiquement en pause à la borne finale du dernier clip.
 
@@ -908,14 +1713,14 @@ Le calcul coûteux beat↔temps n'est pas exécuté à chaque échantillon. Une 
 
 Le quinzième flux vertical introduit la première composante visuelle « studio vintage » sans séparer l'affichage du vrai moteur audio :
 
-1. le point de mesure se trouve sur le bus master stéréo après la sommation des pistes et les états Mute/Solo; il précède le limiteur, afin d'indiquer le niveau réellement produit par le mix. Le témoin `OL` a été séparé de ce point depuis l'ajout du limiteur : il est mesuré après lui, sur l'écrêtage effectivement subi;
+1. le point de mesure initial, en amont du limiteur, a été déplacé en sortie d’écoute (voir « Mesure du master »);
 2. les canaux gauche et droit conservent chacun une enveloppe indépendante fondée sur la valeur absolue du signal;
-3. l'attaque atteint environ 99 % d'un niveau constant en 300 ms, conformément au comportement attendu d'un VU-mètre, tandis que la retombée utilise une constante d'environ 300 ms;
+3. le crête-mètre actuel a une attaque instantanée et une constante de retombée de 850 ms;
 4. le moteur publie les enveloppes toutes les 128 frames, soit environ 2,9 ms à 44,1 kHz, dans deux atomiques float32 partagées avec la source actuellement placée dans Rodio;
 5. la commande de transport déjà interrogée toutes les 50 ms transporte aussi les deux niveaux : aucun nouveau polling IPC n'est créé;
 6. Pause, Seek, changement de source et fin de timeline remettent les valeurs à zéro; un compteur de génération force également la source audio suspendue à réinitialiser ses enveloppes lors de la reprise;
-7. React transforme le niveau linéaire en échelle VU de −20 à +3 dB, avec `0 VU` calibré à 0,35 du niveau float32 maximal;
-8. deux rangées de grandes LED circulaires horizontales flottent directement sur le panneau de l'en-tête, sans boîtier ni cadre : leurs lampes suivent la même échelle VU non linéaire, de vert à orange puis rouge, et un voyant circulaire `OL` séparé signale la surcharge. Les niveaux sont publiés même si Rodio rapporte transitoirement un état de lecture ambigu, afin que l'affichage reste fidèle au signal master produit;
+7. les 24 segments couvrent aujourd’hui −40 à 0 dBFS à raison de 1,67 dB par segment. La dernière LED peut s’allumer au plafond de 0,98 sans que le signal ait été écrêté;
+8. deux rangées de LED montrent les niveaux L/R; les voyants distincts `GR` et `OL` indiquent la réduction et le dépassement résiduel;
 9. le meter est strictement en lecture seule : il n'applique aucun gain, aucune normalisation et aucun traitement au signal observé;
 
 Les LED du VU changent d'état directement et sans ombre portée dynamique. La lecture les actualise fréquemment; `box-shadow` ne peut pas être composé par Chromium et une trace le signalait encore comme animation à chaque changement de diode, même après retrait de la transition explicite. La couleur et le relief de la lentille suffisent à lire le niveau, sans transformer le VU en source continue de peinture et de layerisation.
@@ -933,7 +1738,7 @@ Le seizième flux vertical introduit une automation de gain non destructive sur 
 2. les positions sont calées au quart de beat et les points d'une même piste sont ordonnés dans le temps;
 3. avant le premier point et après le dernier, le gain du point terminal est maintenu; sans point, la piste reste à `0 dB`;
 4. entre deux points, l'interpolation est linéaire dans le domaine des décibels, puis convertie en amplitude par `10^(dB/20)`;
-5. `−∞` est persisté par `NULL`, affiché comme une coupure complète et utilise `−60 dB` uniquement comme extrémité mathématique d'une rampe;
+5. `−∞` est persisté par `NULL` ; deux bornes à `−∞` coupent tout le segment, et `−60 dB` ne sert de borne de calcul que si une seule extrémité est à `−∞`;
 6. le gain est calculé séparément pour A/B/C après le time-stretch et avant la sommation master float32;
 7. le mélange interne n'est plus abaissé automatiquement selon le nombre de clips superposés : le niveau de la timeline correspond donc au niveau nominal de la Preview à gain unitaire;
 8. le VU observe le master avant sa borne de sortie, tandis qu'un état `OL` atomique s'allume dès que la valeur absolue non écrêtée dépasse la borne physique de `0,98` et conserve une brève rémanence visuelle;
@@ -958,7 +1763,7 @@ Le dix-septième flux vertical remplace le prototype de raccord granulaire dont 
 8. le moteur demande la fréquence d'échantillonnage réelle au périphérique Rodio/CPAL et construit la timeline à cette fréquence; une sortie Windows à 48 kHz ne reçoit donc plus une source artificiellement déclarée à 44,1 kHz;
 9. les conversions secondes↔frames, la durée, le Seek et les constantes de temps du VU utilisent tous cette même fréquence réelle;
 10. le décodage et tout le chemin DSP restent en float32. Un échantillon PCM 16 bits est représentable exactement en float32; cette conversion n'est ni une modulation, ni une source de granulation.
-11. pendant Play, la zone visible reçoit une demi-largeur de viewport virtuelle avant et après son contenu. Le playhead reste alors au centre physique, tandis que `scrollLeft` suit sa position musicale à chaque état de transport; les deux extrémités conservent ainsi ce centrage sans coordonnée de défilement négative.
+11. en suivi détaillé, la timeline reçoit une demi-fenêtre virtuelle de chaque côté. Une translation horizontale garde la lecture centrée jusqu’aux extrémités. En vue d’ensemble, seul le trait se déplace sur le mix fixe ;
 12. le gain de repos d'une piste sans automation est `DEFAULT_TRACK_GAIN_DB`, une constante unique que lisent le moteur float32, le node posé automatiquement et la ligne affichée. Elle valait `−6 dB` — la réserve classique pour deux platines, puisque deux morceaux beatmatchés ont leurs kicks en phase et s'additionnent de +6 dB dans le pire cas. Ce chiffre datait d'une sortie bornée en dur, où tout dépassement s'entendait; le limiteur occupant désormais cette place et travaillant par défaut, elle passe à `−4 dB`. Le moteur en tenait autrefois sa propre copie en dur, que changer la première aurait laissée derrière;
 13. l'insertion d'un clip écrit deux Volume Nodes persistants à cette même valeur, calés au début et à la fin visuels de son audio. Une node déjà présente exactement à cette position reste l'autorité et n'est jamais écrasée;
 14. un déplacement de clip sélectionne les nodes de son ancienne piste dont la position appartient à son intervalle audio, puis les translate du même nombre de beats et les place sur la nouvelle piste avec le clip;
@@ -967,7 +1772,7 @@ Le dix-septième flux vertical remplace le prototype de raccord granulaire dont 
 17. le schéma SQLite 12 ajoute `artist`, `title` et `id3_scanned`. Au premier démarrage après migration, les fichiers existants et accessibles sont relus une fois afin de compléter leurs tags sans réimportation; un fichier absent est laissé à analyser lorsqu'il redevient disponible.
 18. l'interface dérive l'état « IN USE » de la liste des clips du projet : une entrée de Library déjà référencée reçoit un repère visuel, sans être désactivée, car le doublage intentionnel d'un morceau doit rester possible.
 19. le tri de Library reste une vue locale React, donc il ne modifie ni l'ordre stocké dans SQLite ni le projet. Il peut ordonner les entrées par artiste, titre, BPM ou état « IN USE »; un second clic inverse la direction, et les valeurs absentes restent après les valeurs connues.
-20. la suppression d'une entrée de Library est désormais une action contextuelle : un clic droit sur sa ligne ouvre `Remove Track`. Cette action conserve sa sémantique existante — la référence SQLite et les clips associés sont supprimés, mais le MP3 source n'est jamais effacé.
+20. un clic droit sur une entrée de Library propose `Remove Track`. La commande est désactivée tant qu'un clip du morceau est présent dans la timeline. Elle ne supprime jamais le fichier audio.
 21. l'état « IN USE » est volontairement porté uniquement par l'overlay de la ligne, dans une teinte bleu-gris à faible opacité distincte des commandes d'ajout. Le BPM est présenté près du titre et Preview occupe la cellule de droite; une correction manuelle est signalée par un encadré crème, sans texte ni score de confiance.
 22. Preview et l'éditeur Beatgrid utilisent une unique sortie Rodio, distincte du moteur de timeline. Les MP3 sont lus à leur taux d'échantillonnage déclaré puis convertis au taux du périphérique par le mixer; le VBR influe sur l'indexation et le Seek, pas sur la hauteur. La sortie Preview demande un tampon de 4 096 frames afin de privilégier une lecture stable pendant le décodage continu; si ce format n'est pas accepté par le périphérique, l'ouverture standard Rodio est conservée comme repli.
 23. un clic de positionnement dans la timeline alors qu'une Preview est chargée est une bascule explicite vers la timeline : il enregistre d'abord le nouveau beat, libère la sortie Preview puis prépare et démarre le moteur timeline à cette position. Un cache timeline sans sortie active n'est jamais Seeké directement; il sera recréé par cette préparation.
@@ -1127,7 +1932,7 @@ Tap 1 remplit directement le BPM et le premier temps, mais ne persiste rien. Dè
 
 Le mini-player du Beatgrid Editor offre `½ SPEED`. Il s'agit volontairement d'un varispeed Rodio à `0.5`, et non du time-stretch musical de la timeline : le pitch descend, mais les attaques restent franches pour être pointées à la main. Rodio exprime toutefois `Player::get_pos()` dans le temps transformé par le varispeed : à demi-vitesse, cette coordonnée avance deux fois plus loin que la position équivalente dans le MP3 source. `PreviewEngine` multiplie donc la position Rodio par la vitesse avant de la publier, et divise inversement toute cible de Seek par cette vitesse. Tap 1 reçoit ainsi des positions source et calcule le BPM natif — donc deux fois le BPM brut observé à demi-vitesse. Lors d'un changement de vitesse, le moteur capture d'abord la position source avec l'ancien facteur, puis se recale avec le nouveau afin d'éviter tout saut. La commande IPC n'accepte que `0.5` et `1.0`. Charger un autre morceau, céder la sortie à la timeline ou fermer l'éditeur remet la Preview à vitesse normale.
 
-La rangée de correction ne contient plus `÷2` ni `×2`. Le bouton `Clear` est rendu en permanence, désactivé tant que la série est vide : sa place est réservée avant la première pression et Tap 1 ne peut donc plus se déplacer sous la souris au milieu d'une mesure. L'accuracy RMS n'est affichée qu'une fois les quatre prises minimales obtenues; son nombre seul devient vert lorsqu'elle est strictement inférieure à 20 ms. Avant quatre prises, aucune couleur ne prétend qu'une précision a déjà été mesurée.
+La rangée de correction ne contient plus `÷2` ni `×2`. Le bouton `Clear` reste en place et devient disponible dès qu’une première capture est en cours, avant même sa réponse. Tap 1 ne se déplace donc pas sous la souris. L’erreur RMS n’est affichée qu’une fois les quatre prises minimales obtenues ; son nombre seul devient vert lorsqu’elle est strictement inférieure à 20 ms.
 
 ### 5. Timeline et clips
 
@@ -1153,7 +1958,7 @@ Chaque clip dispose de sa propre chaîne d'égalisation paramétrique stéréo 3
 - **Passe-Haut (HPF)** : Filtre Biquad passe-haut avec fréquence de coupure ajustable de 20 Hz à 20 000 Hz.
 - **Égaliseur Bell Paramétrique (EQ3)** : Filtre Biquad peaking/notch permettant une atténuation progressive jusqu'à **-∞ dB** (coupure totale / notch) et une amplification jusqu'à **+6 dB**, avec un facteur de résonance Q ajustable de 0,1 à 10,0.
 - **Passe-Bas (LPF)** : Filtre Biquad passe-bas avec fréquence de coupure ajustable de 20 Hz à 20 000 Hz.
-- **Interface & Temps Réel Direct** : La fenêtre modale `ClipEqModal.tsx` et les menus d'aide contextuelle au survol (tooltips) sont intégralement en **anglais**. Tout ajustement graphique sur l'écran LCD ou via les curseurs s'applique **instantanément sur la lecture audio en cours** et persiste dans SQLite (colonne `eq_settings` via la migration v15).
+- **Interface et lecture** : la fenêtre `ClipEqModal.tsx` et ses infobulles sont en anglais. Le graphique réagit immédiatement. L’envoi au moteur et à SQLite (colonne `eq_settings`, migration v15) est différé de 200 ms pendant le réglage ; fermer déclenche la validation sans ce délai.
 
 #### Scission de Clip (Touche "B" / Subclips Autonomes & Anti-Chevauchement)
 Appuyer sur la touche **"B"** scinde le clip de la **piste armée** au curseur de lecture. La piste est armée en pointant n'importe où dedans — bande de filtre, forme d'onde, ou l'espace entre les deux — et un repère rubis l'indique à côté de sa colonne M/S. Sans cette désignation, le raccourci prenait le premier clip du tableau enjambant le playhead, c'est-à-dire un clip arbitraire dès que plusieurs pistes jouent ensemble. `Shift+S` et `Shift+M` agissent sur la même piste armée. La scission produit :
@@ -1205,7 +2010,7 @@ Dans le jalon 0.0.14, `TempoMap` est l'autorité commune. Elle a d'abord intégr
 
 ### 8. Effets et routage
 
-Le chemin de signal est aujourd'hui le suivant : source du clip, time-stretch, égaliseur du clip, filtre de la sous-piste, automation de volume de la voie, sommation, puis la chaîne master — sidechain, compresseur, teinte de console, mesure, limiteur, borne de sortie.
+Le chemin de signal est aujourd’hui le suivant : source du clip, time-stretch, égaliseur du clip, filtre de la voie, volume, panoramique, bitcrush, Duck ciblé, puis sommation. Le master applique le compresseur et la teinte de console, reçoit les retours d’effets, puis applique le limiteur et la borne d’écoute avant la mesure des niveaux L/R.
 
 Cette section décrivait autrefois cette chaîne comme un projet. Elle est implémentée : le détail de chaque module et le raisonnement derrière son caractère se trouvent dans « Effets internes modulaires », plus haut dans ce document. Le sidechain n'a pas d'interrupteur global — un clip porte la clé ou ne la porte pas —, et son détecteur écoute le clip-clé réel plutôt qu'une copie interne.
 
@@ -1303,10 +2108,10 @@ comme le double.
 
 ### Ce qui les sépare : le routage
 
-Trois sont des **départs**. L'envoi est pris après le filtre, le volume et le
-panoramique de la piste — donc baisser une piste baisse ses effets — et le
-retour se somme au master après le compresseur, avant le VU et le limiteur. Les
-queues échappent ainsi au pompage du sidechain, et le limiteur les voit.
+Trois sont des **départs**. L’envoi est pris après le filtre, le volume,
+le panoramique, le bitcrush et le Duck de la piste. Le retour se somme au
+master après le compresseur, avant le VU et le limiteur. Les queues
+échappent ainsi au pompage du sidechain, et le limiteur les voit.
 
 Le bitcrush est un **insert**. Sommé au sec, on entendrait le son propre avec du
 grain par-dessus, alors que ce qu'on lui demande est de *remplacer* le son
@@ -1322,10 +2127,11 @@ reconstruit le plan, et une pièce reconstruite est une pièce vide. La queue
 mourait donc à l'instant précis où l'on relâchait le bouton — celui où elle
 devait commencer.
 
-Le verrou est pris une fois par image, jamais par échantillon. `try_seek` ne
-vide plus rien : il sert aussi bien à un déplacement voulu qu'au
-repositionnement qui suit une édition, et il ne peut pas les distinguer. C'est
-au moteur, qui sait pourquoi il déplace, d'appeler `EffectTails::reset`.
+Le verrou est pris une fois par image stéréo pendant le mixage.
+La source vide les retours dans `try_seek` uniquement si le moteur a
+signalé un saut volontaire (`jump_requested`). Une édition en lecture
+conserve les queues ; après édition en pause, `reset_changed` ne vide
+que les familles concernées.
 
 Les budgets de queue sont exprimés **en secondes** et convertis pour la
 fréquence de sortie réelle. Écrits en images à 48 kHz, ils étaient coupés de

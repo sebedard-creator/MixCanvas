@@ -1821,6 +1821,7 @@ body,
 
 .bpm-column{
   display: flex;
+  min-width: 84px;
   flex-direction: column;
   align-items: stretch;
   gap: 3px;
@@ -2005,11 +2006,11 @@ body,
   cursor: not-allowed;
 }
 
-/* Deux boutons de largeur egale au-dessus de HELP, dans la meme colonne. */
+/* SAVE, PACK et LOAD au-dessus de HELP. */
 .project-file-row{
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
 }
 
 .help-btn:disabled{
@@ -2036,9 +2037,10 @@ body,
   overscroll-behavior: contain;
 }
 
+/* En vue d’ensemble, la règle et les voies s’arrêtent à la largeur du
+   projet. Les marges de centrage ne font pas partie de la zone musicale. */
 .timeline-content{
   height: 100%;
-  min-width: 100%;
   min-height: 330px;
 }
 
@@ -3267,12 +3269,8 @@ body,
   background: #dc2626;
   box-shadow: 0 0 8px rgba(220, 38, 38, 0.5);
   pointer-events: none;
-}
-
-/* La tête vit au-dessus du viewport, pas dans la surface qui défile. Le signal
-   visuel reste donc exactement au centre pendant Play, sans translation du
-   grand sous-arbre de clips, de courbes et de waveforms. */
-.timeline-playhead--fixed{
+  /* Le suivi reste centré ; paintView positionne le trait sur le projet fixe
+     en vue d’ensemble. Le milieu du trait désigne le beat. */
   left: 50%;
   transform: translateX(-50%);
 }
@@ -4753,7 +4751,7 @@ body,
 }
 
 /* The two LED rows fill the meter's height rather than sitting centred in it, so
-   the bar lines up with the OL box beside it and the lenses read as rectangles
+   the bar lines up with the GR/OL lamps and the lenses read as rectangles
    instead of small squares. */
 .led-vu-channels{
   display: flex;
@@ -4846,15 +4844,14 @@ body,
   background: linear-gradient(180deg, #ff8b7d 0%, #e5342a 50%, #b81c14 100%);
 }
 
-/* The overload lamp keeps its own small plate at the end of the window, raised
-   just enough to read as a separate part rather than a wider lens. */
-.vu-overload-container{
+/* Playback protection: gain reduction and residual overload. */
+.vu-indicators{
   display: inline-flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 3px;
-  padding: 3px 6px;
+  padding: 2px 3px;
   align-self: stretch;
   border-radius: 4px;
   border: 1px solid rgba(255, 255, 255, 0.07);
@@ -4864,7 +4861,13 @@ body,
     0 1px 0 rgba(var(--control-glint, 255, 255, 255), 0.04);
 }
 
-.vu-overload-label{
+.vu-indicator{
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.vu-indicator-label{
   color: #8b98a9;
   font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
   font-size: 7.5px;
@@ -4873,12 +4876,12 @@ body,
   line-height: 1;
 }
 
-.vu-overload-socket{
+.vu-indicator-socket{
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   padding: 1px;
   border-radius: 50%;
   background: #0a0c10;
@@ -4887,26 +4890,32 @@ body,
     0 0.5px 0 rgba(var(--control-glint, 255, 255, 255), 0.1);
 }
 
-.vu-overload-led{
+.vu-indicator-led{
   display: block;
   width: 100%;
   height: 100%;
   border: 0;
   border-radius: 50%;
   background: radial-gradient(circle at 35% 30%, #2a1616 0%, #16090b 70%, #0c0406 100%);
-  transition:
-    background 40ms ease,
-    box-shadow 40ms ease;
 }
 
 /* Lit like the lamps on the transport keys, so the console has one vocabulary
    for "this is on" wherever it appears. */
-.vu-overload-led.is-active{
+.vu-indicator-led--OL.is-active{
   background: radial-gradient(circle at 35% 30%, #fffaf7 0%, #ff5a45 45%, #dc2626 100%);
   box-shadow:
     0 0 4px #ff6a5a,
     0 0 9px rgba(255, 90, 70, 0.9),
     0 0 16px rgba(220, 38, 38, 0.5);
+}
+
+.vu-indicator-led--GR{
+  background: radial-gradient(circle at 35% 30%, #372810, #150e06 75%);
+}
+
+.vu-indicator-led--GR.is-active{
+  background: radial-gradient(circle at 35% 30%, #fffadc, #ffbf3d 48%, #db790d);
+  box-shadow: 0 0 4px #ffb02e, 0 0 9px rgba(255, 161, 37, 0.68);
 }
 
 /* ==========================================================================
@@ -6194,6 +6203,7 @@ body,
 
 /* Photorealistic Teenage Engineering Horizontal Timeline Scrollbar */
 .timeline-horizontal-scrollbar{
+  touch-action: none;
   flex: 0 0 auto;
   width: 100%;
   height: 24px;

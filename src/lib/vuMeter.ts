@@ -12,12 +12,12 @@
  * L'ancienne référence était par ailleurs une amplitude de 0,35, soit
  * −9,1 dBFS pour « 0 VU », et le haut de l'échelle tombait à −6,1 dBFS. Les
  * six derniers décibels avant l'écrêtage n'existaient donc pas à l'écran, et
- * c'est précisément là que la décision se prend. Le mètre est lu avant le
- * limiteur : il doit pouvoir montrer ce que le limiteur va rattraper.
+ * c'est précisément là que la décision se prend. Le mètre suit maintenant
+ * la sortie après LIMIT. Le témoin GR indique la réduction de gain.
  *
  * La graduation part maintenant du plein niveau. Sur vingt-quatre diodes,
- * quarante décibels font 1,67 dB par diode, partout, et la dernière est
- * l'écrêtage lui-même.
+ * quarante décibels font 1,67 dB par diode. La dernière peut donc s'allumer
+ * sans écrêtage : seul OL signale un dépassement.
  */
 const MIN_VU_DB = -40;
 const MAX_VU_DB = 0;

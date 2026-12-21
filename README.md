@@ -2,7 +2,7 @@
 
 **Build DJ mixes with the precision of a timeline and the feel of a studio.**
 
-Version **1.9.5** · [Download for Windows](https://github.com/sebedard-creator/MixCanvas/releases/tag/v1.9.5) · [Changelog](changelog.md)
+Version **1.9.6** · [Download for Windows x64](https://github.com/sebedard-creator/MixCanvas/releases/download/v1.9.6/MixCanvas-1.9.6-portable.exe) · [Release notes](release-notes/1.9.6.md) · [Changelog](changelog.md)
 
 MixCanvas is a free, open-source Windows application for creating complete DJ
 mixes before the party starts. Import your own MP3, WAV or FLAC files, correct
@@ -11,6 +11,15 @@ transitions with automation, and play or export the finished mix.
 
 It is deliberately focused: no streaming service, no account, no cloud library,
 and no VST plugin ecosystem. Your music, your files, your computer.
+
+**New in 1.9.6:** Take a mix to another PC with **PACK**, work through long
+sets with less memory tied up in old loops, and see exactly when **LIMIT**
+turns the mix down. [See all changes and download checksums](https://github.com/sebedard-creator/MixCanvas/releases/tag/v1.9.6).
+
+> **Upgrading from 1.9.5 or earlier?** Close MixCanvas and back up the entire
+> **MixCanvas Files** folder and your `.mixcanvas` projects before first launch.
+> Version 1.9.6 upgrades the local Library to schema 42. Older versions cannot
+> open the upgraded Library. Keep the backup if you need to roll back.
 
 ## Why MixCanvas
 
@@ -32,8 +41,8 @@ you want, and keep editing while the timeline plays.
   is already placed.
 - Four effects you play by hand while the mix runs, recorded onto the timeline.
 - Local audio processing in 32-bit floating point.
-- A saved project carries the whole session, and saving cannot cost you the
-  previous version of the file.
+- Save a second version of your mix with its own stems and baked clips.
+- **PACK** your project and all its audio into a folder you can take to another PC.
 - No subscriptions, no telemetry, and no network connection required.
 
 ![MixCanvas: the console with transport, VU meters and Mix FX pads above stereo tracks carrying clips, waveforms, tempo targets and automation, with the Library on the right](assets/screenshots/timeline.png)
@@ -51,7 +60,8 @@ editable while it plays.*
 3. Click a track name to preview it, correct its grid if required, then drag
    its name or **+** button onto the Timeline. Drop it onto an existing clip
    to choose **Insert before**, **Insert after**, or **Cancel**.
-4. Arrange, beatmatch, automate, play, save, and bounce the finished mix.
+4. Arrange, beatmatch and automate. **SAVE** keeps an editable project,
+   **PACK** copies it with its audio, and **Bounce Mix** exports a WAV or MP3.
 
 ## Appearance
 
@@ -69,15 +79,26 @@ selected theme.
   when available.
 - Sort by BPM, artist, title, or timeline use; used tracks receive a visual
   overlay to prevent accidental duplicate additions.
+- Right-click **Remove Track** to remove an unused song from the Library,
+  not from disk. Remove its timeline clips first. If any Undo or Redo
+  steps would be lost, MixCanvas asks before proceeding.
 - Filter the library from the magnifier beside the sort keys. It searches the
   artist, the title, the file name and the folder at once, ignoring case,
   accents and punctuation, and matches your words in any order.
 - Click a track name to hear it. The player above the list has a seekable
   waveform and progress control.
 - Local automatic BPM, beat, downbeat, and waveform analysis.
-- Beatgrid Editor with preview playback, manual BPM, half/double tempo tools,
-  Tap 1 downbeat capture, Snap to Beat, and restoration of the automatic result.
+- In the Beatgrid Editor, preview at normal or half speed. **Tap 1** on at
+  least four consecutive bars, then **Snap to beat** and **Save**. You can
+  also edit the BPM and first downbeat by hand. **Clear** resets the tap
+  series to the saved grid, even while Snap is running.
 - Manual corrections remain yours: re-analysis does not overwrite them.
+- If re-analysis fails or would overlap clips on the same track, the last
+  usable beatgrid and waveform stay in place. Open the Beatgrid Editor to
+  see the error and retry.
+- Saved projects keep their BPM and first downbeat even when the local
+  analysis changes. To adopt the local result, open the Beatgrid Editor,
+  choose **Restore Automatic**, then **Save**. Save the project to keep it.
 - Right-click a song's BPM to disable or enable **tempo matching**, or use the
   same toggle in the Beatgrid Editor. **OFF** plays the song at its original
   speed in every clip, independently of the mix tempo. Its analyzed BPM and
@@ -112,8 +133,11 @@ audible, guided, and repeatable.*
   scroll together.
 - Zoom with Ctrl + wheel or the R/T keys; use Shift + wheel to scroll along the
   timeline.
-- Continuous zoom, full-project zoom-out, centered playhead follow, click-to-seek,
-  and a horizontal navigator.
+- Zoom out to see the full mix and its automation. The playhead moves across
+  the overview. Zoom in and the timeline scrolls under a centered playhead.
+- Click the timeline or drag the horizontal navigator to seek. Switching
+  apps ends the drag. Jump to a new section to
+  hear its automation without echoes from the previous section.
 - Drag clips, trim either edge, split a clip, remove it, or undo/redo up to
   fifty edits. Undo restores a clip whole, its separated voices and its bake
   included — deleting one and changing your mind costs nothing.
@@ -124,7 +148,14 @@ audible, guided, and repeatable.*
   was.
 - Mute a single clip with its `M` key, without touching the two clips beside
   it on the same track. Nothing is destroyed: its EQ, the automation drawn over
-  it and its bake stay put and come back untouched.
+  it and its bake stay put and come back untouched. Split a muted clip and
+  both halves stay silent until you unmute them independently. Muting every
+  clip keeps the playhead moving in silence.
+- On long sets, MixCanvas prepares upcoming clips and loop repeats in the
+  background and releases their audio buffers when they finish. Only repeats
+  near the visible timeline need waveform drawing. If a file becomes
+  unreadable during playback, a warning names it. Mute the affected clip
+  to keep working on the rest of the mix.
 - Right-click a clip to duplicate it, exactly as it is trimmed. The copy never
   displaces anything: it goes to a free track at the same beats when there is
   one, otherwise immediately beside the clip, and says so plainly when there is
@@ -154,7 +185,8 @@ MixCanvas lets you draw transitions directly where they happen.
 - Volume automation from −∞ dB to +12 dB, on a fader taper rather than a
   ruler: half way down the lane is −10 dB, the way it is on a console, and the
   decibel or two below unity where most of the work happens gets the room it
-  needs.
+  needs. Set two consecutive volume nodes to −∞ to silence just that
+  stretch of the track without cutting off existing reverb or delay tails.
 - Pan automation with a constant-power pan law.
 - Smart Filter automation: draw high-pass or low-pass sweeps as visual curves,
   reshape them, and remove them with a right click.
@@ -205,7 +237,8 @@ Nothing to open and nothing to put away.
   in both colours.
 - An eraser pad on each track wipes every effect it sweeps over, in one undoable
   step. The track falls silent under it as you go, so you hear what you are
-  removing while you remove it.
+  removing while you remove it. Edit a pass while paused, undo it or redo it,
+  and you'll hear the change the next time you press Play.
 - A pad lights whenever its effect is sounding — under your finger, or under the
   playhead when a recorded pass plays back.
 - The pads have no keyboard shortcuts. With a mouse that means one effect at a
@@ -219,17 +252,22 @@ Nothing to open and nothing to put away.
 - Four-band EQ on every clip, adjustable during playback: high-pass, two
   parametric bells, low-pass, and an output gain. The graph shows what the
   filters do, so the bells keep their full range however far the clip's gain is
-  pushed.
+  pushed. Close the EQ to keep your last adjustment. One Undo restores all
+  the settings you started with.
 - Sidechain compression on four tracks: the chain key cycles through off, key
   and ducking, so you pick which clip pumps under the source and which one
-  stays untouched. The key pumps only the clips you mark.
+  stays untouched. The key plays normally until it overlaps an audible
+  clip marked **Duck**. During the overlap, it acts as a silent trigger.
+  Only marked clips and their sends dip. Reverb, flange and delay tails
+  already ringing keep playing naturally.
 - Master Glue Compressor with console colour and saturation, on from the start.
   A console bus has its glue and its colour all the time; finding them behind a
   switch means mixing a while without, then rebalancing once they come in.
-- Stereo-linked master limiter and a real post-limiter OL overload lamp. This
-  one is a safeguard for listening, and it stays out of the way of the
-  mastering limiter on the bounce.
-- Vintage stereo VU meters driven by the actual output signal.
+- **LIMIT** protects stereo playback without boosting the mix. The mastering
+  limiter for Bounce Mix is separate.
+- Vintage stereo meters show the output **after LIMIT**. Amber **GR** means
+  the limiter is reducing gain. Red **OL** means a peak still exceeded the
+  ceiling, which can happen during the limiter's 2 ms attack.
 - All decoding, time-stretching, automation, mixing, and processing run in
   float32 at the audio device's native sample rate.
 
@@ -246,8 +284,18 @@ Nothing to open and nothing to put away.
   entire song unnecessarily.
 - A baked clip separates too, and it is the baked file that gets separated, so
   the voice you get carries the effects you baked in.
-- BAKE renders a clip and its effects into a reusable audio file to lighten a
-  dense mix. Baking is reversible and restores the automation it replaced.
+- BAKE prints the clip EQ, filter, volume and pan into a 32-bit float stereo
+  WAV. Tempo changes, live effects and master processing stay adjustable.
+  The fader returns to its usual −4 dB mark, which adds **no further gain**
+  on the baked clip. Centered balance preserves both channels.
+- UNBAKE restores the original EQ and automation **only in the baked section**
+  and replaces edits made there. Split a baked clip and you can unbake either
+  half without erasing edits on the other. Volume and pan Draws come back as
+  editable strokes. A stroke crossing the boundary becomes separate pieces,
+  so **Delete Draw** affects only the piece you choose.
+- Older bakes keep their original playback behavior. They restore the stored
+  points, but cannot recover Draw links that were never saved. To update a
+  bake, save a copy of the project, then UNBAKE and BAKE again.
 
 ## Save and export
 
@@ -265,18 +313,30 @@ tracks for you.
   what it is about to do before it does it.</em>
 </p>
 
-- Save and load portable .mixcanvas projects. A saved file carries the whole
-  session — clips and their trims, EQ, separated voices and bakes, every
-  automation curve, and the effect passes you played by hand. Saving writes
-  beside the old file and swaps it in, so an interrupted save cannot cost you
-  the previous version.
-- Older three-track projects open with an empty track D. Projects containing a
+- **SAVE** writes a `.mixcanvas` file with your Library, beatgrids, clips,
+  trims, EQ, automation and recorded effect passes. It links to the audio.
+  Keep your original songs and **MixCanvas Files** with your backups.
+- **PACK** creates a separate copy in an **empty folder**, leaving your
+  open session untouched. It includes every Library track (even unused
+  songs), the clips’ stems and BAKE files. Allow space for all that audio.
+  Copy the **whole folder** to the other PC and **LOAD** `Project.mixcanvas`.
+  Keep the numbered files inside `Audio` unchanged. If you moved `Audio`
+  separately, select it when prompted. MixCanvas checks the contents of
+  every file before switching sessions, even when two songs share a name.
+- Packed projects use **format 4** and require **MixCanvas 1.9.6 or later**. To update
+  a portable copy, PACK again into a different empty folder. To keep editing
+  locally, SAVE under a new name and keep the packed audio in place.
+  For older projects, use PACK while the original files are still available.
+- Save to a new filename to make a variant with its own stems and baked
+  clips. MixCanvas checks the copies before replacing the project file.
+  Both versions still use the same original songs.
+- Older three-track projects open with an empty track D. With SAVE, projects containing a
   song with tempo matching disabled use format 3 and require **MixCanvas 1.9.5
   or later**. Projects with tempo matching enabled for every Library song keep
   format 2, compatible with 1.9.0 or later.
-- Existing libraries upgrade automatically. An upgraded Library requires
-  1.9.5 or later, so back up your **MixCanvas Files** folder and `.mixcanvas`
-  projects before upgrading if you need to return to an earlier release.
+- Bounce Mix protects source audio, stems and baked clips, including media
+  kept for Undo. It replaces an existing export only after a successful render.
+  If a source cannot be read, the export stops instead of silently dropping it.
 - Bounce the complete mix to 16-bit / 44.1 kHz stereo WAV with dither, or to
   44.1 kHz CBR 320 kbps stereo MP3 encoded with LAME at its most thorough
   setting. The mix reaches the encoder in floating point, so an MP3 is never
@@ -299,10 +359,14 @@ tracks for you.
 MixCanvas makes no network request. BPM detection, waveform generation, vocal
 separation, and all audio processing run on your machine.
 
-Everything MixCanvas creates lives in MixCanvas Files beside the executable:
-the database, extracted resources, separated stems, baked clips, and project
-media. Copy the executable and that folder to move your setup. Your original
-audio files always stay where you put them.
+Download the portable executable to a writable folder and run it there. No
+installer is needed. To keep using an existing Library, back it up first,
+then put the new executable beside the existing **MixCanvas Files** folder.
+
+MixCanvas keeps the working database, extracted resources and generated media
+in **MixCanvas Files** beside the executable. SAVE, PACK and BOUNCE write to
+the locations you choose. Use PACK to transfer a project with its audio;
+copying the executable and database alone does not transfer your songs.
 
 ### Windows requirement
 
@@ -343,9 +407,16 @@ anything at first launch.
 Close MixCanvas before running check.cmd: Windows locks the bundled ONNX Runtime
 DLL while the app is open.
 
-Create a single-file portable build with:
+For a single-file Windows build, supply the three additional files that are
+not tracked in Git. Check them against [the bundled file checksums](THIRD_PARTY_NOTICES.md):
 
-    npx tauri build --no-bundle -f embed-resources
+- `src-tauri/resources/onnxruntime.dll`
+- `src-tauri/resources/onnxruntime_providers_shared.dll`
+- `src-tauri/resources/models/open-unmix-vocals-fp16.onnx`
+
+Then run:
+
+    .\node_modules\.bin\tauri.cmd build --no-bundle -f embed-resources -- --locked
 
 The embed-resources feature packages the interface, analysis models, and ONNX
 Runtime into the executable.

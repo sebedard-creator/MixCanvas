@@ -112,7 +112,7 @@ const SHORTCUTS: ShortcutItem[] = [
   { surface: "control", group: "On a clip", keys: ["BAKE"], description: "Click a baked clip again to undo it: the automation comes back, replacing anything drawn since" },
 
   { surface: "control", group: "Transport rail", keys: ["COMP"], description: "Master glue compressor and its console colour" },
-  { surface: "control", group: "Transport rail", keys: ["LIMIT"], description: "Master limiter on the output bus" },
+  { surface: "control", group: "Transport rail", keys: ["LIMIT"], description: "Playback protection. The stereo meters show the output after LIMIT. GR (amber) shows gain reduction; OL (red) means a peak still exceeded the ceiling. Bounce mastering is separate." },
   { surface: "control", group: "Transport rail", keys: ["VIEW"], description: "Cycle the automation lines shown" },
   { surface: "control", group: "Transport rail", keys: ["DRAW"], description: "What the pencil draws — shape on the left, period on the right. Off unless VIEW shows volume or pan on its own" },
   { surface: "control", group: "Transport rail", keys: ["AUTO"], description: "Autoplay, along the bottom of PLAY — off, a click in the timeline only moves the playhead" },
@@ -120,7 +120,8 @@ const SHORTCUTS: ShortcutItem[] = [
   { surface: "control", group: "Transport rail", keys: ["Eraser"], description: "The last pad on each track — sweep it while the music runs to wipe every effect it passes over" },
 
   { surface: "control", group: "Project", keys: ["BOUNCE MIX"], description: "Render the whole timeline offline to a 16-bit 44.1 kHz stereo WAV, with an optional mastering limiter — a brickwall with look-ahead that lifts the mix to its ceiling and never lets anything past it" },
-  { surface: "control", group: "Project", keys: ["SAVE", "LOAD"], description: "Write or reopen a .mixcanvas file — library, beatgrids and timeline together" },
+  { surface: "control", group: "Project", keys: ["SAVE", "LOAD"], description: "Save or open a .mixcanvas project. SAVE links to the original audio files." },
+  { surface: "control", group: "Project", keys: ["PACK"], description: "Copy the full Library, stems and BAKE audio to an empty folder. Move the whole folder, then LOAD Project.mixcanvas." },
 ];
 
 const SURFACES: { id: Surface; title: string; hint: string }[] = [

@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "geometry": {
+    "initialBpm": 120,
+    "points": [
+      {"beat":4,"bpm":160},
+      {"beat":8,"bpm":80}
+    ],
+    "clock": [
+      {"beat":0,"seconds":0,"bpm":120},
+      {"beat":1.25,"seconds":0.615384615385,"bpm":130},
+      {"beat":3.999,"seconds":1.78970989011,"bpm":150},
+      {"beat":4,"seconds":1.79010989011,"bpm":160},
+      {"beat":4.5,"seconds":1.97760989011,"bpm":160},
+      {"beat":6,"seconds":2.593681318681,"bpm":120},
+      {"beat":7.25,"seconds":3.243681318681,"bpm":100},
+      {"beat":8,"seconds":3.693681318681,"bpm":80},
+      {"beat":9.5,"seconds":4.818681318681,"bpm":80}
+    ],
+    "anchor": 4,
+    "cases": [
+      {
+        "name": "matched loop",
+        "matched": true,
+        "bpm": 120,
+        "durationMs": 1500,
+        "firstBeatMs": 250,
+        "trim": [0.5, 0.5],
+        "lead": 0.75,
+        "tail": 2.25,
+        "turns": [
+          {"start":3.25,"end":4,"trim":[1.75,0.5]},
+          {"start":4,"end":6,"trim":[0.5,0.5]},
+          {"start":6,"end":8,"trim":[0.5,0.5]},
+          {"start":8,"end":8.25,"trim":[0.5,2.25]}
+        ]
+      },
+      {
+        "name": "free loop",
+        "matched": false,
+        "bpm": 120,
+        "durationMs": 1500,
+        "firstBeatMs": 250,
+        "trim": [0.5, 0.5],
+        "lead": 0.75,
+        "tail": 2.25,
+        "turns": [
+          {"start":3.0625,"end":4,"trim":[1.75,0.5]},
+          {"start":4,"end":6.392857142857,"trim":[0.5,0.5]},
+          {"start":6.392857142857,"end":8.128571428571,"trim":[0.5,0.5]},
+          {"start":8.128571428571,"end":8.295238095238,"trim":[0.5,2.25]}
+        ]
+      },
+      {
+        "name": "free one-shot",
+        "matched": false,
+        "bpm": 90,
+        "durationMs": 2000,
+        "firstBeatMs": 400,
+        "trim": [0.3, 0.2],
+        "lead": 0,
+        "tail": 0,
+        "turns": [
+          {"start":3.5,"end":7.271825396825,"trim":[0.3,0.2]}
+        ]
+      }
+    ]
+  },
+  "mix": {
+    "bpm": 120,
+    "sampleRate": 44100,
+    "frames": 44100,
+    "lanes": [
+      {"name":"A","hz":[173.25,211.75],"bpm":120},
+      {"name":"B","hz":[307.5,397.25],"bpm":90},
+      {"name":"C","hz":[487.5,577.75],"bpm":120},
+      {"name":"D","hz":[653.25,733.5],"bpm":120}
+    ],
+    "voxHz": [883.25, 953.75],
+    "instrumentalHz": [1069.5, 1181.25],
+    "volumeB": [
+      [0,-4],
+      [1,-12],
+      [2,-4]
+    ],
+    "panD": [
+      [0,0],
+      [1,0.75],
+      [2,0]
+    ],
+    "eqGainD": -3
+  }
+}

@@ -43,6 +43,13 @@ const CURRENT_DATABASE_SCHEMA: &str = r#"
         added_at        INTEGER NOT NULL DEFAULT (unixepoch())
     );
 
+    -- Seuls les échecs terminés limitent les nouvelles tentatives automatiques.
+    -- Un calcul interrompu ne doit pas se faire passer pour un résultat.
+    CREATE TABLE IF NOT EXISTS analysis_failures (
+        track_id INTEGER PRIMARY KEY REFERENCES library_tracks(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS track_beats (
         track_id    INTEGER NOT NULL REFERENCES library_tracks(id) ON DELETE CASCADE,
         beat_index  INTEGER NOT NULL,
@@ -342,9 +349,8 @@ const CURRENT_DATABASE_SCHEMA: &str = r#"
     -- La restauration réinsère le clip avec son id, donc le rattachement se
     -- fait tout seul.
     --
-    -- Le cycle de vie se règle à la fermeture, où le balayage des orphelins
-    -- vide ces tables : l'historique qui les référençait vit dans l'interface
-    -- et meurt au même instant.
+    -- La fermeture vide ces tables avec l'historique de l'interface.
+    -- Cela n'autorise pas à effacer les WAV des projets enregistrés.
     CREATE TABLE IF NOT EXISTS removed_clip_stems (
         id             INTEGER PRIMARY KEY,
         clip_id        INTEGER NOT NULL,
@@ -377,14 +383,44 @@ const CURRENT_DATABASE_SCHEMA: &str = r#"
         right_rms      BLOB
     );
 
-    PRAGMA user_version = 41;
+    PRAGMA user_version = 42;
 "#;
 
 /// Schema version described by `CURRENT_DATABASE_SCHEMA`. The constant and the
 /// `PRAGMA user_version` above must move together: the schema is also replayed
 /// after a migration, so a stale value there would push the database back down
 /// and replay the last migrations on every start.
-const LATEST_SCHEMA_VERSION: i64 = 41;
+const LATEST_SCHEMA_VERSION: i64 = 42;
+
+// La grille de travail survit au redémarrage. La détection locale reste
+// séparée : ni une analyse en arrière-plan ni une ouverture ne l'écrase.
+const PROJECT_GRIDS: &str = r#"
+    CREATE TABLE IF NOT EXISTS project_grids (
+        track_id INTEGER PRIMARY KEY REFERENCES library_tracks(id) ON DELETE CASCADE,
+        duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+        bpm REAL, first_beat_ms INTEGER, beat_count INTEGER NOT NULL,
+        bpm_confidence REAL, analysis_status TEXT NOT NULL, analysis_version INTEGER NOT NULL
+    );
+"#;
+
+// Les valeurs automatiques absentes du fichier ne doivent pas être
+// complétées avec une autre grille si la piste est corrigée à la main.
+const SESSION_TRACKS: &str = r#"
+    CREATE TEMP VIEW IF NOT EXISTS session_tracks AS
+    SELECT t.id, t.file_path, t.file_name, t.artist, t.title, t.sample_rate, t.channels,
+           t.manual_bpm, t.manual_first_beat_ms, t.tempo_matching_enabled,
+           t.bpm AS local_bpm, t.first_beat_ms AS local_first_beat_ms,
+           t.bpm_confidence AS local_confidence, t.analysis_status AS local_status,
+           t.analysis_error, t.analysis_version AS local_version,
+           COALESCE(g.duration_ms, t.duration_ms) AS duration_ms,
+           CASE WHEN g.track_id IS NULL THEN t.bpm ELSE g.bpm END AS bpm,
+           CASE WHEN g.track_id IS NULL THEN t.first_beat_ms ELSE g.first_beat_ms END AS first_beat_ms,
+           CASE WHEN g.track_id IS NULL THEN t.bpm_confidence ELSE g.bpm_confidence END AS bpm_confidence,
+           COALESCE(g.beat_count, t.beat_count) AS beat_count,
+           COALESCE(g.analysis_status, t.analysis_status) AS analysis_status,
+           COALESCE(g.analysis_version, t.analysis_version) AS analysis_version
+    FROM library_tracks AS t LEFT JOIN project_grids AS g ON g.track_id=t.id;
+"#;
 
 const MIGRATE_VERSION_39_TO_40: &str = include_str!("migrations/0040_four_tracks.sql");
 
@@ -606,6 +642,7 @@ pub struct LibraryTrack {
     analysis_status: String,
     analysis_error: Option<String>,
     analysis_version: u32,
+    last_attempt_version: u32,
     is_missing: bool,
     tempo_matching_enabled: bool,
 }
@@ -626,12 +663,14 @@ pub struct AnalysisBatchResult {
     pub tracks: Vec<LibraryTrack>,
     pub analyzed_count: usize,
     pub failed_count: usize,
+    pub skipped_count: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct AnalysisTarget {
     pub id: i64,
     pub file_path: PathBuf,
+    pub ticket: crate::jobs::Ticket,
 }
 
 #[derive(Debug)]
@@ -651,6 +690,71 @@ struct DiscoveredPaths {
     files: Vec<PathBuf>,
     duplicate_count: usize,
     failed_count: usize,
+}
+
+pub(crate) struct LibraryImport {
+    ticket: crate::jobs::Ticket,
+    existing: HashSet<String>,
+}
+
+pub(crate) struct PreparedImport {
+    ticket: crate::jobs::Ticket,
+    candidates: Vec<NewLibraryTrack>,
+    duplicate_count: usize,
+    failed_count: usize,
+}
+
+impl LibraryImport {
+    // No Database / MutexGuard: recursive traversal and tag reads may be slow.
+    pub(crate) fn inspect(self, paths: Vec<String>) -> PreparedImport {
+        let discovered = discover_audio_paths(paths);
+        let mut duplicate_count = discovered.duplicate_count;
+        let mut failed_count = discovered.failed_count;
+        let mut candidates = Vec::new();
+        for path in discovered.files {
+            let path_key = normalize_path_key(&path);
+            if self.existing.contains(&path_key) {
+                duplicate_count += 1;
+                continue;
+            }
+            match inspect_audio(&path) {
+                Ok(metadata) => candidates.push(NewLibraryTrack {
+                    file_name: path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Untitled track".to_owned()),
+                    file_path: path.to_string_lossy().into_owned(),
+                    path_key,
+                    artist: metadata.artist,
+                    title: metadata.title,
+                    duration_ms: duration_millis(metadata.duration),
+                    sample_rate: metadata.sample_rate,
+                    channels: metadata.channels,
+                }),
+                Err(_) => failed_count += 1,
+            }
+        }
+        PreparedImport {
+            ticket: self.ticket,
+            candidates,
+            duplicate_count,
+            failed_count,
+        }
+    }
+}
+
+fn check_track_files(tracks: &mut [LibraryTrack]) {
+    for track in tracks {
+        track.is_missing = !Path::new(&track.file_path).is_file();
+    }
+}
+
+impl LibraryImportResult {
+    // Network file existence probes must not extend the import lock either.
+    pub(crate) fn check_files(mut self) -> Self {
+        check_track_files(&mut self.tracks);
+        self
+    }
 }
 
 /// Le programme travaille en 4/4 : tourner la grille d'une mesure la laisse
@@ -675,7 +779,8 @@ impl LibraryStore {
         connection
             .execute(
                 "UPDATE library_tracks
-                 SET analysis_status = 'not_analyzed'
+                 SET analysis_status = CASE WHEN bpm IS NOT NULL AND first_beat_ms IS NOT NULL
+                                            THEN 'analyzed' ELSE 'not_analyzed' END
                  WHERE analysis_status = 'analyzing'",
                 [],
             )
@@ -684,6 +789,8 @@ impl LibraryStore {
         let mut store = Self { connection };
         store.backfill_audio_metadata()?;
         store.reclaim_free_pages();
+        crate::media_history::init(&store.connection)?;
+        crate::jobs::init(&store.connection)?;
         Ok(store)
     }
 
@@ -741,7 +848,7 @@ impl LibraryStore {
     }
 
     pub fn list_tracks(&self) -> Result<Vec<LibraryTrack>, String> {
-        self.query_tracks(None)
+        Self::query_tracks(&self.connection, None)
     }
 
     /// Une piste seule, telle que la bibliothèque la présente.
@@ -752,18 +859,28 @@ impl LibraryStore {
     /// fichier disparu — et une seconde copie de ce raisonnement finirait par
     /// s'écarter de la première sans que rien ne le signale.
     pub fn track(&self, id: i64) -> Result<Option<LibraryTrack>, String> {
-        Ok(self.query_tracks(Some(id))?.into_iter().next())
+        Ok(Self::query_tracks(&self.connection, Some(id))?
+            .into_iter()
+            .next())
     }
 
-    fn query_tracks(&self, only: Option<i64>) -> Result<Vec<LibraryTrack>, String> {
-        let mut statement = self
-            .connection
+    fn query_tracks(db: &Connection, only: Option<i64>) -> Result<Vec<LibraryTrack>, String> {
+        let mut tracks = Self::read_tracks(db, only)?;
+        check_track_files(&mut tracks);
+        Ok(tracks)
+    }
+
+    fn read_tracks(db: &Connection, only: Option<i64>) -> Result<Vec<LibraryTrack>, String> {
+        let mut statement = db
             .prepare(
                 "SELECT id, file_path, file_name, artist, title, duration_ms, sample_rate, channels,
-                        bpm, manual_bpm, bpm_confidence,
-                        first_beat_ms, manual_first_beat_ms, beat_count,
-                        analysis_status, analysis_error, analysis_version, tempo_matching_enabled
-                 FROM library_tracks
+                        local_bpm, manual_bpm, local_confidence,
+                        local_first_beat_ms, manual_first_beat_ms, beat_count,
+                        local_status, analysis_error, local_version, tempo_matching_enabled,
+                        bpm, first_beat_ms,
+                        COALESCE((SELECT version FROM analysis_failures
+                                  WHERE track_id = session_tracks.id), local_version)
+                 FROM session_tracks
                  WHERE ?1 IS NULL OR id = ?1
                  ORDER BY COALESCE(NULLIF(artist, ''), file_name) COLLATE NOCASE,
                           COALESCE(NULLIF(title, ''), file_name) COLLATE NOCASE, id",
@@ -791,6 +908,9 @@ impl LibraryStore {
                     row.get::<_, Option<String>>(15)?,
                     row.get::<_, i64>(16)?,
                     row.get::<_, bool>(17)?,
+                    row.get::<_, Option<f64>>(18)?,
+                    row.get::<_, Option<i64>>(19)?,
+                    row.get::<_, i64>(20)?,
                 ))
             })
             .map_err(database_read_error)?;
@@ -816,14 +936,18 @@ impl LibraryStore {
                 analysis_error,
                 analysis_version,
                 tempo_matching_enabled,
+                session_bpm,
+                session_first_beat_ms,
+                last_attempt_version,
             ) = row.map_err(database_read_error)?;
             let duration_ms = u64::try_from(duration_ms).unwrap_or_default();
             let analyzed_first_beat_ms =
                 analyzed_first_beat_ms.and_then(|value| u64::try_from(value).ok());
             let manual_first_beat_ms =
                 manual_first_beat_ms.and_then(|value| u64::try_from(value).ok());
-            let bpm = manual_bpm.or(analyzed_bpm);
-            let first_beat_ms = manual_first_beat_ms.or(analyzed_first_beat_ms);
+            let bpm = manual_bpm.or(session_bpm);
+            let first_beat_ms = manual_first_beat_ms
+                .or_else(|| session_first_beat_ms.and_then(|ms| ms.try_into().ok()));
             let is_corrected = manual_bpm.is_some() || manual_first_beat_ms.is_some();
             let beat_count = if is_corrected {
                 effective_beat_count(duration_ms, bpm, first_beat_ms)
@@ -833,7 +957,7 @@ impl LibraryStore {
 
             tracks.push(LibraryTrack {
                 id,
-                is_missing: !Path::new(&file_path).is_file(),
+                is_missing: false, // checked after the database read
                 file_path,
                 file_name,
                 artist,
@@ -851,6 +975,7 @@ impl LibraryStore {
                 analysis_status,
                 analysis_error,
                 analysis_version: u32::try_from(analysis_version).unwrap_or_default(),
+                last_attempt_version: u32::try_from(last_attempt_version).unwrap_or_default(),
                 tempo_matching_enabled,
             });
         }
@@ -858,36 +983,34 @@ impl LibraryStore {
         Ok(tracks)
     }
 
-    pub fn import_paths(&mut self, raw_paths: Vec<String>) -> Result<LibraryImportResult, String> {
-        let discovered = discover_audio_paths(raw_paths);
-        let existing_keys = self.existing_path_keys()?;
-        let mut duplicate_count = discovered.duplicate_count;
-        let mut failed_count = discovered.failed_count;
-        let mut candidates = Vec::new();
+    #[cfg(test)]
+    pub fn import_paths(&mut self, paths: Vec<String>) -> Result<LibraryImportResult, String> {
+        let prepared = self.start_import()?.inspect(paths);
+        self.finish_import(prepared)
+            .map(LibraryImportResult::check_files)
+    }
 
-        for path in discovered.files {
-            let path_key = normalize_path_key(&path);
-            if existing_keys.contains(&path_key) {
-                duplicate_count += 1;
-                continue;
-            }
+    pub(crate) fn start_import(&self) -> Result<LibraryImport, String> {
+        static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(LibraryImport {
+            existing: self.existing_path_keys()?,
+            ticket: crate::jobs::Ticket::start(&self.connection, "import", id)?,
+        })
+    }
 
-            match inspect_audio(&path) {
-                Ok(metadata) => candidates.push(NewLibraryTrack {
-                    file_name: path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "Untitled track".to_owned()),
-                    file_path: path.to_string_lossy().into_owned(),
-                    path_key,
-                    artist: metadata.artist,
-                    title: metadata.title,
-                    duration_ms: duration_millis(metadata.duration),
-                    sample_rate: metadata.sample_rate,
-                    channels: metadata.channels,
-                }),
-                Err(_) => failed_count += 1,
-            }
+    pub(crate) fn finish_import(
+        &mut self,
+        prepared: PreparedImport,
+    ) -> Result<LibraryImportResult, String> {
+        let PreparedImport {
+            ticket,
+            candidates,
+            mut duplicate_count,
+            failed_count,
+        } = prepared;
+        if !ticket.take(&self.connection)? {
+            return Err("The session changed during import. Please try again.".to_owned());
         }
 
         let transaction = self
@@ -897,14 +1020,21 @@ impl LibraryStore {
         let mut added_count = 0;
         let mut added_track_ids = Vec::new();
 
-        for track in candidates {
-            let inserted = transaction
-                .execute(
-                    "INSERT OR IGNORE INTO library_tracks
+        {
+            // Re-check the UNIQUE key atomically: a concurrent import can
+            // have inserted the same path since we took the initial snapshot.
+            let mut insert = transaction
+                .prepare(
+                    "INSERT INTO library_tracks
                      (file_path, path_key, file_name, artist, title, id3_scanned,
                       duration_ms, sample_rate, channels)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
-                    params![
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)
+                     ON CONFLICT(path_key) DO NOTHING",
+                )
+                .map_err(database_write_error)?;
+            for track in candidates {
+                let inserted = insert
+                    .execute(params![
                         track.file_path,
                         track.path_key,
                         track.file_name,
@@ -913,22 +1043,22 @@ impl LibraryStore {
                         saturating_i64(track.duration_ms),
                         i64::from(track.sample_rate),
                         i64::from(track.channels),
-                    ],
-                )
-                .map_err(database_write_error)?;
+                    ])
+                    .map_err(database_write_error)?;
 
-            if inserted == 1 {
-                added_count += 1;
-                added_track_ids.push(transaction.last_insert_rowid());
-            } else {
-                duplicate_count += 1;
+                if inserted == 1 {
+                    added_count += 1;
+                    added_track_ids.push(transaction.last_insert_rowid());
+                } else {
+                    duplicate_count += 1;
+                }
             }
         }
 
         transaction.commit().map_err(database_write_error)?;
 
         Ok(LibraryImportResult {
-            tracks: self.list_tracks()?,
+            tracks: Self::read_tracks(&self.connection, None)?,
             added_count,
             added_track_ids,
             duplicate_count,
@@ -997,6 +1127,7 @@ impl LibraryStore {
         self.connection
             .execute_batch(
                 "BEGIN IMMEDIATE;
+                 DELETE FROM temp.pending_jobs;
                  DELETE FROM library_tracks;
                  DELETE FROM timeline_volume_nodes;
                  DELETE FROM timeline_pan_nodes;
@@ -1008,11 +1139,39 @@ impl LibraryStore {
             .map_err(database_write_error)
     }
 
-    pub fn remove_track(&self, id: i64) -> Result<Vec<LibraryTrack>, String> {
-        self.connection
-            .execute("DELETE FROM library_tracks WHERE id = ?1", [id])
+    /// Un clic tardif ne doit ni viser un numéro réattribué ni déclencher
+    /// la cascade des clips. Le test fait partie du DELETE lui-même.
+    pub fn remove_track(&mut self, id: i64, file_path: &str) -> Result<Vec<LibraryTrack>, String> {
+        let tx = self
+            .connection
+            .transaction()
             .map_err(database_write_error)?;
-        self.list_tracks()
+        let removed = tx
+            .execute(
+                "DELETE FROM library_tracks WHERE id=?1 AND file_path=?2
+             AND NOT EXISTS (SELECT 1 FROM timeline_clips WHERE library_track_id=?1)",
+                params![id, file_path],
+            )
+            .map_err(database_write_error)?;
+        if removed != 1 {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM library_tracks WHERE id=?1 AND file_path=?2)",
+                    params![id, file_path],
+                    |row| row.get(0),
+                )
+                .map_err(database_read_error)?;
+            return Err(if exists {
+                "Remove this track’s clips from the timeline first."
+            } else {
+                "This Library entry changed or no longer exists. Select the track again."
+            }
+            .to_owned());
+        }
+        crate::media_history::forget_track(&tx, id)?;
+        let tracks = Self::query_tracks(&tx, None)?;
+        tx.commit().map_err(database_write_error)?;
+        Ok(tracks)
     }
 
     pub fn analysis_targets(&self, ids: &[i64]) -> Result<Vec<AnalysisTarget>, String> {
@@ -1037,6 +1196,7 @@ impl LibraryStore {
             if requested.contains(&id) {
                 targets.push(AnalysisTarget {
                     id,
+                    ticket: crate::jobs::Ticket::start(&self.connection, "analysis", id)?,
                     file_path: PathBuf::from(file_path),
                 });
             }
@@ -1059,45 +1219,28 @@ impl LibraryStore {
             .map_err(database_read_error)?;
         let rows = statement
             .query_map([], |row| {
-                Ok(AnalysisTarget {
-                    id: row.get(0)?,
-                    file_path: PathBuf::from(row.get::<_, String>(1)?),
-                })
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    PathBuf::from(row.get::<_, String>(1)?),
+                ))
             })
             .map_err(database_read_error)?;
-
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(database_read_error)
+        rows.map(|row| {
+            let (id, file_path) = row.map_err(database_read_error)?;
+            Ok(AnalysisTarget {
+                id,
+                file_path,
+                ticket: crate::jobs::Ticket::start(&self.connection, "waveform", id)?,
+            })
+        })
+        .collect()
     }
 
-    pub fn mark_analysis_running(&mut self, id: i64) -> Result<(), String> {
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(database_write_error)?;
-        transaction
-            .execute("DELETE FROM track_beats WHERE track_id = ?1", [id])
-            .map_err(database_write_error)?;
-        transaction
-            .execute("DELETE FROM track_waveforms WHERE track_id = ?1", [id])
-            .map_err(database_write_error)?;
-        transaction
-            .execute(
-                "UPDATE library_tracks
-                 SET bpm = NULL,
-                     bpm_confidence = NULL,
-                     first_beat_ms = NULL,
-                     beat_count = 0,
-                     analysis_status = 'analyzing',
-                     analysis_error = NULL
-                 WHERE id = ?1",
-                [id],
-            )
-            .map_err(database_write_error)?;
-        transaction.commit().map_err(database_write_error)
-    }
+    // L'état « Analyzing » n'existe que dans la fenêtre. Rien de persistant
+    // n'est modifié avant d'avoir le résultat complet.
 
     pub fn save_analysis(&mut self, id: i64, analysis: &BeatAnalysis) -> Result<(), String> {
+        crate::timeline::validate_bpm(analysis.bpm)?;
         let transaction = self
             .connection
             .transaction()
@@ -1126,8 +1269,11 @@ impl LibraryStore {
         }
 
         save_waveform_in_transaction(&transaction, id, &analysis.waveform)?;
-
         transaction
+            .execute("DELETE FROM analysis_failures WHERE track_id=?1", [id])
+            .map_err(database_write_error)?;
+
+        let updated = transaction
             .execute(
                 "UPDATE library_tracks
                  SET bpm = ?2,
@@ -1137,7 +1283,7 @@ impl LibraryStore {
                      analysis_status = 'analyzed',
                      analysis_error = NULL,
                      analysis_version = ?6
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND (duration_ms = 0 OR ?4 <= duration_ms)",
                 params![
                     id,
                     analysis.bpm,
@@ -1148,6 +1294,25 @@ impl LibraryStore {
                 ],
             )
             .map_err(database_write_error)?;
+        if updated != 1 {
+            return Err("The detected downbeat is outside the track.".into());
+        }
+        // Éviter de reconstruire toute la timeline pour chaque morceau importé.
+        let used: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM timeline_clips WHERE library_track_id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(database_read_error)?;
+        if used {
+            let mix = crate::timeline::validate_clip_layout(&transaction)?;
+            if mix.clips.iter().any(|clip| {
+                clip.library_track_id == id && (clip.needs_analysis || clip.duration_beats <= 0.0)
+            }) {
+                return Err("This analysis would leave a clip without playable audio.".into());
+            }
+        }
         transaction.commit().map_err(database_write_error)
     }
 
@@ -1160,16 +1325,68 @@ impl LibraryStore {
         transaction.commit().map_err(database_write_error)
     }
 
-    pub fn mark_analysis_error(&self, id: i64, error: &str) -> Result<(), String> {
-        self.connection
-            .execute(
-                "UPDATE library_tracks
-                 SET analysis_status = 'error', analysis_error = ?2, analysis_version = ?3
-                 WHERE id = ?1",
-                params![id, error, i64::from(ANALYSIS_ALGORITHM_VERSION)],
-            )
+    fn mark_analysis_error(&mut self, id: i64, error: &str) -> Result<(), String> {
+        let tx = self
+            .connection
+            .transaction()
             .map_err(database_write_error)?;
-        Ok(())
+        tx.execute("UPDATE library_tracks SET analysis_status =
+            CASE WHEN bpm IS NOT NULL AND first_beat_ms IS NOT NULL THEN 'analyzed' ELSE 'error' END,
+            analysis_error=?2 WHERE id=?1", params![id,error]).map_err(database_write_error)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO analysis_failures (track_id,version) VALUES (?1,?2)",
+            params![id, ANALYSIS_ALGORITHM_VERSION],
+        )
+        .map_err(database_write_error)?;
+        tx.commit().map_err(database_write_error)
+    }
+
+    /// Appelé sous le verrou de bibliothèque. Une fin obsolète ne publie
+    /// même pas une erreur sur le morceau qui a repris l'identifiant.
+    pub fn finish_analysis(
+        &mut self,
+        target: &AnalysisTarget,
+        source: Option<&crate::jobs::SourceStamp>,
+        result: Result<BeatAnalysis, String>,
+    ) -> Result<Option<bool>, String> {
+        let valid = match source {
+            Some(stamp) => stamp.matches(&target.file_path),
+            None => result.is_err() && crate::jobs::SourceStamp::read(&target.file_path).is_err(),
+        };
+        if !target.ticket.take(&self.connection)? || !valid {
+            return Ok(None);
+        }
+        match result.and_then(|analysis| self.save_analysis(target.id, &analysis)) {
+            Ok(()) => Ok(Some(true)),
+            Err(error) => {
+                self.mark_analysis_error(target.id, &error)?;
+                Ok(Some(false))
+            }
+        }
+    }
+
+    pub fn finish_waveform(
+        &mut self,
+        target: &AnalysisTarget,
+        source: &crate::jobs::SourceStamp,
+        waveform: &WaveformPeaks,
+    ) -> Result<bool, String> {
+        if !target.ticket.take(&self.connection)? || !source.matches(&target.file_path) {
+            return Ok(false);
+        }
+        let missing: bool = self
+            .connection
+            .query_row(
+                "SELECT NOT EXISTS(
+            SELECT 1 FROM track_waveforms WHERE track_id=?1)",
+                [target.id],
+                |row| row.get(0),
+            )
+            .map_err(database_read_error)?;
+        if missing {
+            self.save_waveform(target.id, waveform)?;
+        }
+        Ok(missing)
     }
 
     pub fn update_beatgrid_correction(
@@ -1185,7 +1402,7 @@ impl LibraryStore {
         let duration_ms = self
             .connection
             .query_row(
-                "SELECT duration_ms FROM library_tracks WHERE id = ?1",
+                "SELECT duration_ms FROM session_tracks WHERE id = ?1",
                 [id],
                 |row| row.get::<_, i64>(0),
             )
@@ -1195,15 +1412,22 @@ impl LibraryStore {
             return Err("The first beat cannot fall past the end of the track.".to_owned());
         }
 
-        // Enregistrer exactement ce que l'analyse avait trouvé n'est pas une
-        // correction : c'est y revenir. On efface donc plutôt que d'écrire un
-        // doublon, et la piste cesse de se dire corrigée.
-        //
-        // La règle vit ici et non dans l'interface, pour une raison précise :
-        // « Restore Automatic » remet les champs aux valeurs de l'analyse, et
-        // c'est le même geste que taper ces valeurs à la main. Les deux doivent
-        // finir au même endroit, et un seul écrivain le garantit.
-        if self.matches_analysis(id, bpm, first_beat_ms)? {
+        // Enregistrer la grille déjà affichée ne doit pas transformer
+        // l'analyse du projet en correction manuelle.
+        if self.matches_analysis(id, bpm, first_beat_ms, false)? {
+            return self.reset_beatgrid_correction(id);
+        }
+        // « Restore Automatic » puis Save : reprendre la détection locale
+        // pour ce projet. Garder la durée source enregistrée et figer le
+        // résultat choisi, même si une analyse ultérieure change le cache.
+        if self.matches_analysis(id, bpm, first_beat_ms, true)? {
+            self.connection.execute(
+                "UPDATE project_grids SET
+                   (bpm, first_beat_ms, beat_count, bpm_confidence, analysis_status, analysis_version) =
+                   (SELECT bpm, first_beat_ms, beat_count, bpm_confidence, analysis_status, analysis_version
+                    FROM library_tracks WHERE id=?1)
+                 WHERE track_id=?1", [id],
+            ).map_err(database_write_error)?;
             return self.reset_beatgrid_correction(id);
         }
 
@@ -1240,7 +1464,7 @@ impl LibraryStore {
                 "SELECT COALESCE(manual_bpm, bpm),
                         COALESCE(manual_first_beat_ms, first_beat_ms),
                         duration_ms
-                 FROM library_tracks WHERE id = ?1",
+                 FROM session_tracks WHERE id = ?1",
                 [id],
                 |row| {
                     Ok((
@@ -1287,11 +1511,21 @@ impl LibraryStore {
     /// le même millième, donc une égalité exacte sur des flottants suffirait
     /// presque — presque, et « presque » est ce qui laisserait une piste se
     /// dire corrigée pour un chiffre invisible.
-    fn matches_analysis(&self, id: i64, bpm: f64, first_beat_ms: u64) -> Result<bool, String> {
+    fn matches_analysis(
+        &self,
+        id: i64,
+        bpm: f64,
+        first_beat_ms: u64,
+        local: bool,
+    ) -> Result<bool, String> {
         let analysed = self
             .connection
             .query_row(
-                "SELECT bpm, first_beat_ms FROM library_tracks WHERE id = ?1",
+                if local {
+                    "SELECT bpm, first_beat_ms FROM library_tracks WHERE id = ?1"
+                } else {
+                    "SELECT bpm, first_beat_ms FROM session_tracks WHERE id = ?1"
+                },
                 [id],
                 |row| Ok((row.get::<_, Option<f64>>(0)?, row.get::<_, Option<i64>>(1)?)),
             )
@@ -1574,14 +1808,26 @@ fn migrate_to_four_tracks(connection: &Connection) -> Result<(), String> {
 }
 
 fn initialize_database(connection: &Connection) -> Result<(), String> {
+    migrate_database(connection)?;
+    connection
+        .execute_batch(SESSION_TRACKS)
+        .map_err(database_read_error)
+}
+
+fn migrate_database(connection: &Connection) -> Result<(), String> {
     let mut version = connection
         .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
         .map_err(database_read_error)?;
 
     if version == 0 {
-        return connection
-            .execute_batch(CURRENT_DATABASE_SCHEMA)
-            .map_err(|error| format!("Could not create the library: {error}"));
+        let tx = connection
+            .unchecked_transaction()
+            .map_err(database_write_error)?;
+        tx.execute_batch(CURRENT_DATABASE_SCHEMA)
+            .map_err(database_write_error)?;
+        tx.execute_batch(PROJECT_GRIDS)
+            .map_err(database_write_error)?;
+        return tx.commit().map_err(database_write_error);
     }
     if !(1..=LATEST_SCHEMA_VERSION).contains(&version) {
         return Err(format!(
@@ -2148,6 +2394,17 @@ fn initialize_database(connection: &Connection) -> Result<(), String> {
                 transaction.commit().map_err(database_write_error)?;
                 version = 41;
             }
+            41 => {
+                let tx = connection
+                    .unchecked_transaction()
+                    .map_err(database_write_error)?;
+                tx.execute_batch(PROJECT_GRIDS)
+                    .map_err(database_write_error)?;
+                tx.pragma_update(None, "user_version", 42)
+                    .map_err(database_write_error)?;
+                tx.commit().map_err(database_write_error)?;
+                version = 42;
+            }
             _ => {
                 let (target_version, migration) = match version {
                     1 => (2, MIGRATE_VERSION_1_TO_2),
@@ -2695,7 +2952,7 @@ mod tests {
         let schema = super::CURRENT_DATABASE_SCHEMA
             .replace("lane BETWEEN 0 AND 3", "lane BETWEEN 0 AND 2")
             .replace(", (3, 0, 0)", "")
-            .replace("PRAGMA user_version = 41", "PRAGMA user_version = 39");
+            .replace("PRAGMA user_version = 42", "PRAGMA user_version = 39");
         connection.execute_batch(&schema).unwrap();
         connection.execute_batch(
             "INSERT INTO library_tracks (id, file_path, path_key, file_name, duration_ms, sample_rate, channels)
@@ -2714,6 +2971,42 @@ mod tests {
             connection.execute(&format!("INSERT INTO timeline_{effect}_nodes (lane, beat, value) VALUES (2, 16, 0.7)"), []).unwrap();
         }
         connection
+    }
+
+    #[test]
+    fn project_grid_upgrade_from_41_preserves_the_current_mix() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(super::CURRENT_DATABASE_SCHEMA)
+            .unwrap();
+        connection.execute_batch(
+            "PRAGMA user_version=41;
+             INSERT INTO library_tracks (file_path,path_key,file_name,duration_ms,sample_rate,channels,
+                 bpm,first_beat_ms,manual_bpm,manual_first_beat_ms)
+             VALUES ('x.wav','x.wav','x.wav',4000,44100,2,120,100,122,300);
+             INSERT INTO timeline_clips (library_track_id,lane,anchor_beat,tempo_anchor_beat)
+             VALUES (1,1,8,8);"
+        ).unwrap();
+        super::initialize_database(&connection).unwrap();
+        super::initialize_database(&connection).unwrap();
+        assert_eq!(
+            connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM project_grids", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        crate::media_history::init(&connection).unwrap();
+        let mix = crate::timeline::snapshot(&connection).unwrap();
+        assert_eq!(mix.clips[0].bpm, Some(122.0));
+        assert_eq!(mix.clips[0].first_beat_ms, Some(300));
+        assert_eq!(mix.clips[0].anchor_beat, 8);
     }
 
     #[test]
@@ -2950,7 +3243,9 @@ mod tests {
             store
                 .connection
                 .execute_batch(
-                    "DROP INDEX IF EXISTS library_tracks_artist_title_idx;
+                    "DROP VIEW temp.session_tracks;
+                     DROP TABLE project_grids;
+                     DROP INDEX IF EXISTS library_tracks_artist_title_idx;
                      ALTER TABLE timeline_clips DROP COLUMN tempo_anchor_beat;
                      ALTER TABLE library_tracks DROP COLUMN id3_scanned;
                      ALTER TABLE library_tracks DROP COLUMN title;
@@ -3027,11 +3322,42 @@ mod tests {
     }
 
     #[test]
+    fn import_rechecks_paths_and_rejects_stale_session() {
+        let mut store = LibraryStore::open(Path::new(":memory:")).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        let file = fixtures
+            .join("tagged-stereo.mp3")
+            .to_string_lossy()
+            .into_owned();
+        let first = store.start_import().unwrap().inspect(vec![file.clone()]);
+        let second = store
+            .start_import()
+            .unwrap()
+            .inspect(vec![file.clone(), file.clone()]);
+        let result = store.finish_import(second).unwrap().check_files();
+        assert_eq!((result.added_count, result.duplicate_count), (1, 1));
+        assert!(!result.tracks[0].is_missing);
+        let other = store.finish_import(first).unwrap().check_files();
+        assert_eq!((other.added_count, other.duplicate_count), (0, 1));
+        assert!(other.added_track_ids.is_empty());
+        for clear in [true, false] {
+            let batch = store
+                .start_import()
+                .unwrap()
+                .inspect(vec![fixtures.to_string_lossy().into_owned()]);
+            if clear {
+                store.clear_everything().unwrap();
+            } else {
+                crate::jobs::cancel_all(&store.connection).unwrap();
+            }
+            assert!(store.finish_import(batch).is_err());
+            assert!(store.list_tracks().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn mixed_audio_import_keeps_valid_files_and_reports_corrupt_flac() {
-        let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch(super::DATABASE_PRAGMAS).unwrap();
-        super::initialize_database(&connection).unwrap();
-        let mut store = LibraryStore { connection };
+        let mut store = LibraryStore::open(Path::new(":memory:")).unwrap();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
         let paths: Vec<String> = [
             "pcm24-stereo.wav",
@@ -3520,7 +3846,9 @@ mod tests {
             store
                 .connection
                 .execute_batch(
-                    "DROP INDEX IF EXISTS library_tracks_artist_title_idx;
+                    "DROP VIEW temp.session_tracks;
+                     DROP TABLE project_grids;
+                     DROP INDEX IF EXISTS library_tracks_artist_title_idx;
                      ALTER TABLE timeline_clips DROP COLUMN tempo_anchor_beat;
                      ALTER TABLE library_tracks DROP COLUMN id3_scanned;
                      ALTER TABLE library_tracks DROP COLUMN title;

@@ -24,9 +24,53 @@ export class UndoRedoHistory<T> {
   ) {}
 
   /** Records the state that preceded a successful edit. */
-  push(previousState: T): void {
+  push(previousState: T): T[] {
+    const discarded = [...this.redoStack, ...this.undoStack.slice(this.limit - 1)];
     this.undoStack = [this.store(previousState), ...this.undoStack].slice(0, this.limit);
     this.redoStack = [];
+    return discarded;
+  }
+
+  /** Deux entrées différentes peuvent partager le même rendu audio. */
+  *entries(): IterableIterator<T> {
+    yield* this.undoStack;
+    yield* this.redoStack;
+  }
+
+  /**
+   * A missing track breaks the chain at the first state that needs it.
+   * Do not jump across that state and silently undo unrelated edits.
+   */
+  affectedBy(matches: (state: T) => boolean): T[] {
+    const affected: T[] = [];
+    for (const stack of [this.undoStack, this.redoStack]) {
+      const first = stack.findIndex(matches);
+      if (first >= 0) affected.push(...stack.slice(first));
+    }
+    return affected;
+  }
+
+  invalidate(matches: (state: T) => boolean): T[] {
+    const discarded = this.affectedBy(matches);
+    for (const stack of [this.undoStack, this.redoStack]) {
+      const first = stack.findIndex(matches);
+      if (first >= 0) stack.length = first;
+    }
+    return discarded;
+  }
+
+  /** Keep both stacks intact until the backing transaction succeeds. */
+  async restore<R>(
+    direction: "undo" | "redo",
+    current: T,
+    apply: (target: T) => Promise<R>,
+  ): Promise<R | null> {
+    const stack = direction === "undo" ? this.undoStack : this.redoStack;
+    const target = stack[0];
+    if (target === undefined) return null;
+    const result = await apply(target);
+    this[direction](current);
+    return result;
   }
 
   /** Returns the state to restore, or null when there is nothing to undo. */

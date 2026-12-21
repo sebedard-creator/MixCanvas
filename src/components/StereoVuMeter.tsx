@@ -45,37 +45,30 @@ function LedVuMeter({ channel, level }: { channel: "L" | "R"; level: number }) {
   );
 }
 
-export function StereoVuMeter({ liveTransport }: StereoVuMeterProps) {
-  const [{ leftLevel, rightLevel, overload }, setReading] = useState(() => {
-    const snapshot = liveTransport.read();
-    return {
-      leftLevel: snapshot.meterLeft,
-      rightLevel: snapshot.meterRight,
-      overload: snapshot.meterOverload,
-    };
-  });
+function MeterLamp({ label, active, title }: { label: "GR" | "OL"; active: boolean; title: string }) {
+  return (
+    <div className="vu-indicator" role="img" aria-label={`${title}: ${active ? "active" : "clear"}`} title={title}>
+      <span className="vu-indicator-label">{label}</span>
+      <div className="vu-indicator-socket">
+        <i className={`vu-indicator-led vu-indicator-led--${label}${active ? " is-active" : ""}`} aria-hidden="true" />
+      </div>
+    </div>
+  );
+}
 
-  /**
-   * Un rendu par diode qui change d'état, pas un par mesure reçue.
-   *
-   * Le niveau arrive vingt fois par seconde en valeur continue, mais
-   * l'affichage n'a que vingt-quatre marches : la plupart de ces mesures ne
-   * changeraient rien à l'écran. On ne se réveille que lorsqu'une diode
-   * s'allume ou s'éteint — et le reste du panneau, lui, ne bouge plus du tout.
-   */
+export function StereoVuMeter({ liveTransport }: StereoVuMeterProps) {
+  const [reading, setReading] = useState(() => liveTransport.read());
+
+  // Only refresh the display when a segment or an indicator changes.
   useEffect(() => {
     return liveTransport.subscribe((snapshot) => {
       setReading((current) => {
         const sameDisplay =
-          litSegments(snapshot.meterLeft) === litSegments(current.leftLevel)
-          && litSegments(snapshot.meterRight) === litSegments(current.rightLevel)
-          && snapshot.meterOverload === current.overload;
-        if (sameDisplay) return current;
-        return {
-          leftLevel: snapshot.meterLeft,
-          rightLevel: snapshot.meterRight,
-          overload: snapshot.meterOverload,
-        };
+          litSegments(snapshot.meterLeft) === litSegments(current.meterLeft)
+          && litSegments(snapshot.meterRight) === litSegments(current.meterRight)
+          && snapshot.meterOverload === current.meterOverload
+          && snapshot.meterReduction === current.meterReduction;
+        return sameDisplay ? current : snapshot;
       });
     });
   }, [liveTransport]);
@@ -83,19 +76,12 @@ export function StereoVuMeter({ liveTransport }: StereoVuMeterProps) {
   return (
     <div className="stereo-vu-meter" aria-label="Stereo master bus VU meter">
       <div className="led-vu-channels">
-        <LedVuMeter channel="L" level={leftLevel} />
-        <LedVuMeter channel="R" level={rightLevel} />
+        <LedVuMeter channel="L" level={reading.meterLeft} />
+        <LedVuMeter channel="R" level={reading.meterRight} />
       </div>
-      <div
-        className="vu-overload-container"
-        role="status"
-        aria-label={overload ? "Master overload active" : "Master overload clear"}
-        title="Master overload"
-      >
-        <span className="vu-overload-label">OL</span>
-        <div className="vu-overload-socket">
-          <i className={`vu-overload-led${overload ? " is-active" : ""}`} aria-hidden="true" />
-        </div>
+      <div className="vu-indicators">
+        <MeterLamp label="GR" active={reading.meterReduction} title="Gain reduction by the playback limiter" />
+        <MeterLamp label="OL" active={reading.meterOverload} title="Output overload after the playback limiter" />
       </div>
     </div>
   );

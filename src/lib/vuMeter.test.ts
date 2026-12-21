@@ -85,9 +85,7 @@ describe("vuMeter", () => {
     expect(vuMeterPosition(0)).toBe(0);
   });
 
-  /* Le haut de la barre est le plein niveau, et non plus −6,1 dBFS. Le mètre
-     est lu avant le limiteur : les six derniers décibels avant l'écrêtage
-     étaient invisibles, et c'est là que la décision se prend. */
+  /* Le mètre post-limiteur garde le plein niveau comme référence (0 dBFS). */
   it("calibrates the top of the bar to full scale", () => {
     expect(vuDecibels(1)).toBeCloseTo(0, 8);
     expect(vuMeterPosition(1)).toBeCloseTo(1, 8);

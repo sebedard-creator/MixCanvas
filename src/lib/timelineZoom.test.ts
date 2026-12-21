@@ -8,8 +8,13 @@ import {
   timelineSeekBeat,
   TIMELINE_FIT_RATIO,
   timelineContentLayout,
+  timelineOriginPx,
+  timelinePlayheadX,
+  VIEW_RENDER_STEP_PX,
   visibleMeasures,
 } from "./timelineZoom";
+import { visibleBeatRange } from "./automationWindow";
+import { waveformWindow } from "./waveformWindow";
 
 describe("minimumTimelineZoom", () => {
   it("leaves a gap at each end so the limit is visible", () => {
@@ -84,6 +89,51 @@ describe("timelineContentLayout", () => {
       paddingPx: 0,
       offsetPx: 0,
     });
+  });
+});
+
+describe("timeline overview and follow", () => {
+  it("moves the marker across the fixed mix and seeks to the same beat", () => {
+    const zoom = minimumTimelineZoom(1_000, 1_000);
+    for (const [beat, x] of [[0, 60], [100, 148], [500, 500], [950, 896], [1_000, 940]]) {
+      const layout = timelineContentLayout(beat, zoom, 1_000 * zoom, 1_000);
+      const origin = timelineOriginPx(layout);
+      expect(origin).toBe(60);
+      expect(timelinePlayheadX(beat, zoom, layout)).toBeCloseTo(x, 9);
+      expect(timelineSeekBeat(x + 123, origin + 123, zoom)).toBeCloseTo(beat, 9);
+    }
+  });
+
+  it("does not substitute a manual browsing position for the actual beat in overview", () => {
+    const layout = timelineContentLayout(800, 0.88, 880, 1_000);
+    expect(timelinePlayheadX(100, 0.88, layout)).toBe(148);
+  });
+
+  it("crosses the fit threshold both ways without shifting a beat relative to the artwork", () => {
+    const width = 1_000;
+    for (const beat of [0, 100.25, 500, 999.75, 1_000]) {
+      for (const zoom of [0.88, 0.9999, 1, 1.0001, 16, 1.0001, 1, 0.9999, 0.88]) {
+        const contentWidth = 1_000 * zoom;
+        const layout = timelineContentLayout(beat, zoom, contentWidth, width);
+        const origin = timelineOriginPx(layout);
+        const x = timelinePlayheadX(beat, zoom, layout);
+        expect(x).toBeCloseTo(origin + beat * zoom, 8);
+        expect(timelineSeekBeat(x, origin, zoom)).toBeCloseTo(beat, 8);
+        const range = visibleBeatRange(-origin, zoom, width, VIEW_RENDER_STEP_PX);
+        const wave = waveformWindow(contentWidth, -origin, width)!;
+        if (contentWidth <= width) {
+          expect(origin).toBeCloseTo((width - contentWidth) / 2, 8);
+          expect(range.fromBeat).toBeLessThanOrEqual(0);
+          expect(range.toBeat).toBeGreaterThanOrEqual(1_000);
+          expect(wave).toEqual({ offsetPx: 0, widthPx: contentWidth });
+        } else {
+          expect(x).toBe(width / 2);
+          expect((range.fromBeat + range.toBeat) / 2).toBeCloseTo(beat, 8);
+          expect(wave.offsetPx).toBeLessThanOrEqual(beat * zoom);
+          expect(wave.offsetPx + wave.widthPx).toBeGreaterThanOrEqual(beat * zoom);
+        }
+      }
+    }
   });
 });
 

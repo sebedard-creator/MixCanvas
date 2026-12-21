@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ClipWaveform } from "../components/ClipWaveform";
+import { MAX_TIMELINE_ZOOM, timelineContentLayout, VIEW_RENDER_STEP_PX } from "./timelineZoom";
 
 import {
   WAVEFORM_WINDOW_QUANTUM_PX,
@@ -7,6 +11,71 @@ import {
 } from "./waveformWindow";
 
 describe("waveformWindow", () => {
+  it("keeps the right edge covered after the 511 px alignment case from the audit", () => {
+    const slice = waveformWindow(10_000, 511, 1_024)!;
+    expect(slice.offsetPx).toBe(0);
+    const right = slice.offsetPx + slice.widthPx;
+    expect(right).toBeGreaterThanOrEqual(511 + 1_024 + 100);
+    expect(right).toBeGreaterThanOrEqual(511 + 1_024 + WAVEFORM_WINDOW_QUANTUM_PX);
+  });
+
+  it("covers both directions of travel at every grid phase, at several zooms and viewport sizes", () => {
+    const step = WAVEFORM_WINDOW_QUANTUM_PX;
+    expect(step).toBeGreaterThan(VIEW_RENDER_STEP_PX);
+    for (const zoom of [0.875, 4, 26.5, MAX_TIMELINE_ZOOM]) {
+      const clipWidth = 10_000.125 * zoom;
+      const clipStart = 32.25 * zoom;
+      for (const width of [375, 900, 1_024, 1_365.5, 3_840]) {
+        const first = 4 * step;
+        const block = waveformWindow(clipWidth, first, width)!;
+        expect(block.widthPx).toBeLessThanOrEqual(Math.ceil(width) + 3 * step);
+        for (let phase = 0; phase < step; phase++) {
+          const beat = (clipStart + first + phase + 0.875 + width / 2) / zoom;
+          const view = timelineContentLayout(beat, zoom, clipStart + clipWidth, width);
+          const from = -(view.paddingPx + view.offsetPx) - clipStart;
+          const slice = waveformWindow(clipWidth, from, width)!;
+          // Only one raster per grid cell, even for fractional positions.
+          expect(slice).toEqual(block);
+          expect(slice.offsetPx).toBeLessThanOrEqual(from - step);
+          expect(slice.offsetPx + slice.widthPx).toBeGreaterThanOrEqual(from + width + step);
+        }
+      }
+    }
+  });
+
+  it("clips the margin at either end, including clips just outside the viewport", () => {
+    const step = WAVEFORM_WINDOW_QUANTUM_PX;
+    const width = 900;
+    for (const clipWidth of [24, 600.125, 8_712.375]) {
+      const travel = VIEW_RENDER_STEP_PX - 1;
+      for (const from of [-width - step, -width - travel, -1, 0, clipWidth - 1, clipWidth + travel, clipWidth + step]) {
+        const left = Math.max(0, from - step);
+        const right = Math.min(clipWidth, from + width + step);
+        const slice = waveformWindow(clipWidth, from, width);
+        if (left >= right) {
+          expect(slice).toBeNull();
+        } else {
+          expect(slice!.offsetPx).toBeGreaterThanOrEqual(0);
+          expect(slice!.offsetPx).toBeLessThanOrEqual(left);
+          expect(slice!.offsetPx + slice!.widthPx).toBeGreaterThanOrEqual(right);
+          expect(slice!.offsetPx + slice!.widthPx).toBeLessThanOrEqual(clipWidth);
+        }
+      }
+    }
+  });
+
+  it("renders the last fractional pixel at the same bitmap and CSS width", () => {
+    const waveform = {
+      leftMin: [-1, -1], leftMax: [1, 1], leftRms: [0.5, 0.5],
+      rightMin: [-1, -1], rightMax: [1, 1], rightRms: [0.5, 0.5],
+    };
+    const html = renderToStaticMarkup(createElement(ClipWaveform, {
+      waveform, displayWidth: 600.125, visibleFromPx: 0, visibleWidthPx: 900,
+    }));
+    expect(html).toContain('width="601"');
+    expect(html).toContain("width:601px");
+  });
+
   it("returns nothing for a clip entirely off screen", () => {
     // Le second gain après la réduction : un clip hors champ ne produit aucune
     // géométrie du tout.

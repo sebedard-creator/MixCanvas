@@ -124,13 +124,14 @@ export function LibraryPanel({
      raison d'en être la source, et l'y garder aurait fait vivre l'état à un
      endroit et sa persistance à un autre. */
   const [contextMenu, setContextMenu] = useState<LibraryContextMenu | null>(null);
+  const trackInUse = contextMenu !== null && timelineTrackOrder.has(contextMenu.track.id);
   useLayoutEffect(() => {
     if (!contextMenu || !contextMenuRef.current) return;
     const bounds = contextMenuRef.current.getBoundingClientRect();
     const x = Math.max(8, Math.min(contextMenu.x, window.innerWidth - bounds.width - 8));
     const y = Math.max(8, Math.min(contextMenu.y, window.innerHeight - bounds.height - 8));
     if (x !== contextMenu.x || y !== contextMenu.y) setContextMenu({ ...contextMenu, x, y });
-  }, [contextMenu]);
+  }, [contextMenu, trackInUse]);
   /**
    * La recherche par nom, et si sa boîte est ouverte.
    *
@@ -579,13 +580,14 @@ export function LibraryPanel({
             type="button"
             role="menuitem"
             className="is-destructive"
-            disabled={libraryBusy || analysisBusy}
+            disabled={trackInUse || libraryBusy || analysisBusy || timelineAddBusy}
+            title={trackInUse ? "Remove this track’s clips from the timeline first." : "Keep the audio file on disk"}
             onClick={() => {
               setContextMenu(null);
               onRemove(contextMenu.track);
             }}
           >
-            Remove Track
+            {trackInUse ? "Remove Track — in timeline" : "Remove Track"}
           </button>
         </div>
       )}

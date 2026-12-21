@@ -36,7 +36,7 @@ export function formatAnalysisProgress(done: number, total: number): string {
   return `Analyzing ${current} of ${total}...`;
 }
 
-type AnalysisCounts = Pick<AnalysisBatchResult, "analyzedCount" | "failedCount">;
+type AnalysisCounts = Omit<AnalysisBatchResult, "tracks">;
 
 export function formatAnalysisSummary(counts: AnalysisCounts): string {
   const details: string[] = [];
@@ -47,6 +47,10 @@ export function formatAnalysisSummary(counts: AnalysisCounts): string {
 
   if (counts.failedCount > 0) {
     details.push(`${counts.failedCount} failure${counts.failedCount > 1 ? "s" : ""}`);
+  }
+
+  if (counts.skippedCount > 0) {
+    details.push(`${counts.skippedCount} skipped after changes — reanalyze to retry`);
   }
 
   return details.length > 0 ? details.join(" · ") : "No tracks to analyze.";

@@ -37,6 +37,8 @@ export interface TimelineInsertion {
 
 export interface TimelineClip {
   id: number;
+  /** Référence opaque de session, conservée même sans waveform dans Undo. */
+  mediaRevision?: string;
   libraryTrackId: number;
   fileName: string;
   filePath: string;
@@ -132,6 +134,13 @@ export interface TimelineReverbNode {
   value: number;
 }
 
+/** A committed edit. A playback failure does not roll back the snapshot. */
+export interface TimelineEdit<T = TimelineSnapshot> {
+  snapshot: T;
+  playbackError: string | null;
+  transport: TimelineTransportSnapshot | null;
+}
+
 export interface TimelineSnapshot {
   projectBpm: number;
   limiterEnabled: boolean;
@@ -197,4 +206,5 @@ export interface TimelineTransportSnapshot {
   meterLeft: number;
   meterRight: number;
   meterOverload: boolean;
+  meterReduction: boolean;
 }

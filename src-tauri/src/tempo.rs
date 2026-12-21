@@ -1,4 +1,5 @@
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,12 @@ impl TempoPoint {
 /// qu'une carte de tempo aberrante ne demande jamais un tableau démesuré.
 const MAX_TABLE_BEATS: usize = 100_000;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Beat {
+    seconds: f64,
+    bpm: f64,
+}
+
 /// La carte de tempo du projet.
 ///
 /// **Le tempo est constant à l'intérieur d'un temps et ne change qu'à sa
@@ -56,7 +63,7 @@ const MAX_TABLE_BEATS: usize = 100_000;
 /// approximation subie.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TempoMap {
-    points: Vec<TempoPoint>,
+    points: Arc<[TempoPoint]>,
     /// Secondes écoulées au **début** du temps `n`, pour `n` allant de zéro à
     /// la dernière ancre.
     ///
@@ -67,7 +74,7 @@ pub struct TempoMap {
     /// chemin audio — une fois par grain WSOLA. Une boucle sur les trente mille
     /// temps d'un mix y coûterait ce que la recherche de WSOLA a déjà coûté une
     /// fois cette semaine.
-    beat_seconds: Vec<f64>,
+    beats: Arc<Vec<Beat>>,
 }
 
 impl TempoMap {
@@ -100,57 +107,42 @@ impl TempoMap {
             deduplicated.push(point);
         }
 
-        let mut map = Self {
-            points: deduplicated,
-            beat_seconds: Vec::new(),
-        };
-        map.beat_seconds = map.accumulate_beat_seconds();
-        Ok(map)
-    }
-
-    /// Les secondes écoulées au début de chaque temps entier, jusqu'à la
-    /// dernière ancre. Au-delà le tempo ne bouge plus et une multiplication
-    /// suffit.
-    fn accumulate_beat_seconds(&self) -> Vec<f64> {
-        let last_anchor_beat = self
-            .points
-            .last()
-            .map_or(0.0, |point| point.beat)
-            .max(0.0)
-            .ceil();
-        let covered = (last_anchor_beat as usize).min(MAX_TABLE_BEATS);
-
-        let mut table = Vec::with_capacity(covered + 1);
+        let points = deduplicated;
+        let last = points.last().unwrap().beat.ceil() as usize;
+        let covered = last.min(MAX_TABLE_BEATS);
+        let mut beats = Vec::with_capacity(covered + 1);
         let mut elapsed = 0.0;
-        table.push(elapsed);
-        for beat in 0..covered {
-            elapsed += 60.0 / self.ramp_bpm_at(beat as f64);
-            table.push(elapsed);
+        let mut right = 0;
+        for index in 0..=covered {
+            let beat = index as f64;
+            // Keep the preceding segment at an exact anchor, including the
+            // original order of floating-point operations.
+            while right < points.len() && points[right].beat < beat {
+                right += 1;
+            }
+            let bpm = Self::interpolate(&points, right, beat);
+            beats.push(Beat {
+                seconds: elapsed,
+                bpm,
+            });
+            elapsed += 60.0 / bpm;
         }
-        table
+        Ok(Self {
+            points: points.into(),
+            beats: Arc::new(beats),
+        })
     }
 
-    /// Le tempo que la rampe atteint à cet endroit, sans quantification.
-    ///
-    /// C'est l'ancienne interpolation continue, devenue interne : elle ne sert
-    /// plus qu'à donner son tempo à un temps entier, jamais à décrire ce que le
-    /// moteur joue entre deux temps.
-    fn ramp_bpm_at(&self, beat: f64) -> f64 {
-        let first = self.points[0];
-        if beat <= first.beat {
-            return first.bpm;
+    fn interpolate(points: &[TempoPoint], right: usize, beat: f64) -> f64 {
+        if right == 0 {
+            return points[0].bpm;
         }
-
-        for window in self.points.windows(2) {
-            let start = window[0];
-            let end = window[1];
-            if beat <= end.beat {
-                let progress = (beat - start.beat) / (end.beat - start.beat);
-                return start.bpm + (end.bpm - start.bpm) * progress;
-            }
-        }
-
-        self.points.last().map_or(first.bpm, |point| point.bpm)
+        let start = points[right - 1];
+        let Some(end) = points.get(right) else {
+            return start.bpm;
+        };
+        let progress = (beat - start.beat) / (end.beat - start.beat);
+        start.bpm + (end.bpm - start.bpm) * progress
     }
 
     pub fn points(&self) -> &[TempoPoint] {
@@ -159,18 +151,25 @@ impl TempoMap {
 
     /// Le tempo en vigueur à cet endroit — celui du **temps** qui le contient.
     pub fn bpm_at_beat(&self, beat: f64) -> f64 {
-        self.ramp_bpm_at(beat.max(0.0).floor())
+        let whole = beat.max(0.0).floor();
+        if let Some(entry) = self.beats.get(whole as usize) {
+            return entry.bpm;
+        }
+        // Beyond the safety cap, preserve the original interpolation.
+        let right = self.points.partition_point(|point| point.beat < whole);
+        Self::interpolate(&self.points, right, whole)
     }
 
     pub fn seconds_at_beat(&self, beat: f64) -> f64 {
         let beat = beat.max(0.0);
         let whole = beat.floor();
-        let index = (whole as usize).min(self.beat_seconds.len() - 1);
+        let index = (whole as usize).min(self.beats.len() - 1);
         let anchor_beat = index as f64;
 
         // Un temps dure `60 / bpm`, et ce BPM tient d'un bout à l'autre : la
         // part entamée du temps courant est donc une simple proportion.
-        self.beat_seconds[index] + (beat - anchor_beat) * 60.0 / self.ramp_bpm_at(anchor_beat)
+        let entry = self.beats[index];
+        entry.seconds + (beat - anchor_beat) * 60.0 / entry.bpm
     }
 
     pub fn beat_at_seconds(&self, seconds: f64) -> f64 {
@@ -178,8 +177,8 @@ impl TempoMap {
         // Le tableau est croissant par construction — un temps dure toujours
         // une durée strictement positive —, donc il se cherche par dichotomie.
         let index = match self
-            .beat_seconds
-            .binary_search_by(|elapsed| elapsed.total_cmp(&seconds))
+            .beats
+            .binary_search_by(|entry| entry.seconds.total_cmp(&seconds))
         {
             Ok(found) => return found as f64,
             Err(0) => 0,
@@ -187,8 +186,8 @@ impl TempoMap {
         };
 
         let anchor_beat = index as f64;
-        let bpm = self.ramp_bpm_at(anchor_beat);
-        anchor_beat + (seconds - self.beat_seconds[index]) * bpm / 60.0
+        let entry = self.beats[index];
+        anchor_beat + (seconds - entry.seconds) * entry.bpm / 60.0
     }
 
     pub fn bpm_extrema_between(&self, start_beat: f64, end_beat: f64) -> (f64, f64) {
@@ -201,11 +200,13 @@ impl TempoMap {
         minimum = minimum.min(end_bpm);
         maximum = maximum.max(end_bpm);
 
-        for point in &self.points {
-            if point.beat > start_beat && point.beat < end_beat {
-                minimum = minimum.min(point.bpm);
-                maximum = maximum.max(point.bpm);
-            }
+        let first = self.points.partition_point(|p| p.beat <= start_beat);
+        for point in self.points[first..]
+            .iter()
+            .take_while(|p| p.beat < end_beat)
+        {
+            minimum = minimum.min(point.bpm);
+            maximum = maximum.max(point.bpm);
         }
 
         (minimum, maximum)
@@ -213,12 +214,38 @@ impl TempoMap {
 
     pub fn signature(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for point in &self.points {
+        for point in self.points.iter() {
             point.beat.to_bits().hash(&mut hasher);
             point.bpm.to_bits().hash(&mut hasher);
             point.clip_id.hash(&mut hasher);
         }
         hasher.finish()
+    }
+}
+
+/// The effect rack consumes consecutive frames of one immutable mix.
+/// A seek or replacement starts a fresh cursor. Evaluate the edge with the
+/// same seconds -> beat arithmetic as random access: multiplying a boundary
+/// by the sample rate and rounding it can move a tempo step by one frame.
+#[derive(Default)]
+pub(crate) struct TempoCursor {
+    start: usize,
+    refresh: usize,
+    bpm: f64,
+}
+
+impl TempoCursor {
+    pub(crate) fn bpm(&mut self, map: &TempoMap, frame: usize, rate: u32) -> f64 {
+        if frame < self.start || frame >= self.refresh {
+            let seconds = frame as f64 / f64::from(rate);
+            let beat = map.beat_at_seconds(seconds).floor();
+            self.bpm = map.bpm_at_beat(beat);
+            self.start = frame;
+            let boundary = map.seconds_at_beat(beat + 1.0) * f64::from(rate);
+            // Recheck the last candidate before the edge as well as the edge.
+            self.refresh = (boundary as usize).saturating_sub(1).max(frame + 1);
+        }
+        self.bpm
     }
 }
 
@@ -237,7 +264,7 @@ rampe **continue** — un logarithme et une exponentielle, la forme close de
 l'intégrale de `1/bpm` quand le BPM varie linéairement. Le tempo étant
 désormais constant sur chaque temps, cette intégrale n'a plus d'objet : la
 durée d'un temps vaut `60 / bpm` et la somme est accumulée une fois pour
-toutes dans `beat_seconds`. */
+toutes dans `beats`. */
 
 #[cfg(test)]
 mod tests {
@@ -252,6 +279,124 @@ mod tests {
             ],
         )
         .expect("valid tempo map")
+    }
+
+    #[test]
+    #[ignore = "isolated timing benchmark; run with optimizations and --nocapture"]
+    fn profile_long_tempo_map() {
+        use std::{hint::black_box, time::Instant};
+
+        for count in [1, 50, 200, 500] {
+            let points: Vec<_> = (1..=count)
+                .map(|i| {
+                    TempoPoint::clip_target(
+                        21600.0 * i as f64 / count as f64,
+                        120.0 + (i % 7) as f64,
+                        i,
+                    )
+                })
+                .collect();
+            let mut build = Vec::new();
+            let mut lookups = Vec::new();
+            let mut sequential = Vec::new();
+            for _ in 0..9 {
+                let now = Instant::now();
+                let map = TempoMap::new(120.0, black_box(points.clone())).unwrap();
+                build.push(now.elapsed());
+                let now = Instant::now();
+                for frame in 0..44100 {
+                    let seconds = black_box((9800 * 44100 + frame) as f64 / 44100.0);
+                    black_box(map.bpm_at_beat(map.beat_at_seconds(seconds)));
+                }
+                lookups.push(now.elapsed());
+                let mut cursor = TempoCursor::default();
+                let now = Instant::now();
+                for frame in 0..44100 {
+                    black_box(cursor.bpm(&map, black_box(9800 * 44100 + frame), 44100));
+                }
+                sequential.push(now.elapsed());
+            }
+            build.sort_unstable();
+            lookups.sort_unstable();
+            sequential.sort_unstable();
+            println!(
+                "{count}: build {:?}, lookups {:?}, sequential {:?}",
+                build[4], lookups[4], sequential[4]
+            );
+        }
+    }
+
+    // Reference the pre-indexing interpolation and accumulation order.
+    fn reference_bpm(points: &[TempoPoint], beat: f64) -> f64 {
+        let beat = beat.floor();
+        if beat <= points[0].beat {
+            return points[0].bpm;
+        }
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if beat <= b.beat {
+                let fraction = (beat - a.beat) / (b.beat - a.beat);
+                return a.bpm + (b.bpm - a.bpm) * fraction;
+            }
+        }
+        points.last().unwrap().bpm
+    }
+
+    #[test]
+    fn indexed_map_matches_original_at_every_boundary_and_fractional_anchor() {
+        let mut points = vec![
+            TempoPoint::clip_target(0.0, 117.25, 1),
+            TempoPoint::clip_target(3.25, 160.5, 2),
+            TempoPoint::clip_target(3.75, 88.0, 3),
+        ];
+        for i in 1..=500 {
+            points.push(TempoPoint::clip_target(
+                i as f64 * 43.2,
+                120.0 + (i % 7) as f64,
+                i + 3,
+            ));
+        }
+        let map = TempoMap::new(120.0, points).unwrap();
+        let shared = map.clone();
+        assert!(Arc::ptr_eq(&map.beats, &shared.beats));
+        assert!(Arc::ptr_eq(&map.points, &shared.points));
+        let mut elapsed = 0.0;
+        for n in 0..=21_600 {
+            let beat = n as f64;
+            let bpm = reference_bpm(map.points(), beat);
+            assert_eq!(map.bpm_at_beat(beat + 0.75), bpm);
+            assert_eq!(map.seconds_at_beat(beat), elapsed);
+            assert_eq!(map.beat_at_seconds(elapsed), beat);
+            assert_eq!(map.seconds_at_beat(beat + 0.25), elapsed + 15.0 / bpm);
+            elapsed += 60.0 / bpm;
+        }
+    }
+
+    #[test]
+    fn effect_cursor_agrees_frame_for_frame_across_edges_and_jumps() {
+        let map = TempoMap::new(
+            120.0,
+            vec![
+                TempoPoint::clip_target(3.25, 105.0, 2),
+                TempoPoint::clip_target(9.0, 137.5, 3),
+                TempoPoint::clip_target(21_600.0, 121.5, 4),
+            ],
+        )
+        .unwrap();
+        for rate in [44_100, 48_000, 96_000] {
+            let mut cursor = TempoCursor::default();
+            for beat in [0, 3, 4, 5, 9, 21_599, 21_600, 21_601, 1, 2] {
+                let edge = (map.seconds_at_beat(beat as f64) * rate as f64) as usize;
+                for frame in edge.saturating_sub(16)..=edge + rate as usize {
+                    let pos = map.beat_at_seconds(frame as f64 / rate as f64);
+                    assert_eq!(
+                        cursor.bpm(&map, frame, rate),
+                        map.bpm_at_beat(pos),
+                        "{frame}@{rate}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

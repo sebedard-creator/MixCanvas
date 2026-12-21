@@ -27,6 +27,7 @@ use rubato::{
 
 use crate::analysis::{WAVEFORM_BUCKET_COUNT, WaveformPeaks};
 use crate::audio::open_audio_decoder;
+use crate::media::PendingWav;
 
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
@@ -265,8 +266,8 @@ impl StftPlan {
 
 /// Ce que la séparation a produit.
 pub struct StemFiles {
-    pub vocals: PathBuf,
-    pub instrumental: PathBuf,
+    pub(crate) vocals: PendingWav,
+    pub(crate) instrumental: PendingWav,
     /// L'instant de la source où ces fichiers commencent. Le plan de rendu
     /// décale le premier temps d'autant, faute de quoi le clip jouerait à côté
     /// de sa grille.
@@ -281,6 +282,61 @@ pub struct StemFiles {
     /// c'est exactement ce que le clip jouerait si on l'allongeait.
     pub vocals_waveform: WaveformPeaks,
     pub instrumental_waveform: WaveformPeaks,
+}
+
+fn write_stem(path: PathBuf, channels: [&[f32]; 2]) -> Result<PendingWav, String> {
+    let wav = PendingWav::create(path, 44 + 4 * channels[0].len() as u64)?;
+    encode_stereo_wav(wav.file(), channels[0], channels[1])?;
+    wav.file()
+        .sync_all()
+        .map_err(|error| format!("Could not finish the stem: {error}"))?;
+    Ok(wav)
+}
+
+impl StemFiles {
+    pub(crate) fn stage(
+        output_dir: &Path,
+        name: &str,
+        vocals: [&[f32]; 2],
+        instrumental: [&[f32]; 2],
+        first_sample: usize,
+        source_samples: usize,
+    ) -> Result<Self, String> {
+        if vocals[0].is_empty()
+            || vocals
+                .into_iter()
+                .chain(instrumental)
+                .any(|channel| channel.len() != vocals[0].len())
+        {
+            return Err("The two stems must cover the same audio.".to_owned());
+        }
+        std::fs::create_dir_all(output_dir)
+            .map_err(|error| format!("The stems folder could not be created: {error}"))?;
+        let prefix = format!("{name}-{}", uuid::Uuid::new_v4());
+        let path = |kind| output_dir.join(format!("{prefix} [{kind}].wav"));
+        Ok(Self {
+            vocals: write_stem(path("vocals"), vocals)?,
+            instrumental: write_stem(path("instrumental"), instrumental)?,
+            vocals_waveform: peaks_over_source(vocals[0], vocals[1], first_sample, source_samples),
+            instrumental_waveform: peaks_over_source(
+                instrumental[0],
+                instrumental[1],
+                first_sample,
+                source_samples,
+            ),
+            source_from_ms: first_sample as f64 * 1000.0 / REQUIRED_SAMPLE_RATE as f64,
+        })
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        self.vocals.verify()?;
+        self.instrumental.verify()
+    }
+
+    pub(crate) fn publish(self) {
+        self.vocals.publish();
+        self.instrumental.publish();
+    }
 }
 
 /// Range des échantillons dans les cases d'une forme d'onde du morceau entier.
@@ -461,7 +517,6 @@ pub fn separate_track(
         channels[0].len()
     };
     let mut first_sample = 0_usize;
-    let mut from_ms = 0.0_f64;
     if let Some((start_ms, end_ms)) = window {
         let total = channels[0].len();
         let first = ((start_ms - STEM_MARGIN_MS).max(0.0) / 1000.0 * sample_rate as f64) as usize;
@@ -473,7 +528,6 @@ pub fn separate_track(
             *channel = channel[first..last].to_vec();
         }
         first_sample = first;
-        from_ms = first as f64 * 1000.0 / sample_rate as f64;
     }
 
     let samples = channels[0].len();
@@ -553,13 +607,6 @@ pub fn separate_track(
         .map(|(signal, weight)| plan.finish(signal, weight, samples))
         .collect();
 
-    let vocals_path = output_dir.join(format!("{name} [vocals].wav"));
-    let instrumental_path = output_dir.join(format!("{name} [instrumental].wav"));
-
-    std::fs::create_dir_all(output_dir)
-        .map_err(|error| format!("The stems folder could not be created: {error}"))?;
-    write_stereo_wav(&vocals_path, &vocals[0], &vocals[1])?;
-
     // L'instrumental est ce qui reste, littéralement. Les deux fichiers se
     // resomment donc exactement en l'original.
     let left: Vec<f32> = channels[0]
@@ -572,25 +619,25 @@ pub fn separate_track(
         .zip(&vocals[1])
         .map(|(mix, vocals)| mix - vocals)
         .collect();
-    write_stereo_wav(&instrumental_path, &left, &right)?;
-
-    Ok(StemFiles {
-        vocals_waveform: peaks_over_source(&vocals[0], &vocals[1], first_sample, source_samples),
-        instrumental_waveform: peaks_over_source(&left, &right, first_sample, source_samples),
-        vocals: vocals_path,
-        instrumental: instrumental_path,
-        source_from_ms: from_ms,
-    })
+    StemFiles::stage(
+        output_dir,
+        name,
+        [&vocals[0], &vocals[1]],
+        [&left, &right],
+        first_sample,
+        source_samples,
+    )
 }
 
-/// Écrit un WAV entier 16 bits à 44,1 kHz, entrelacé.
-///
-/// Le même format que le bounce, et pour la même raison : c'est ce que toute
-/// application sait lire, et ce que la bibliothèque saura relire pour rejouer
-/// le stem.
+#[cfg(test)]
 pub(crate) fn write_stereo_wav(path: &Path, left: &[f32], right: &[f32]) -> Result<(), String> {
     let file =
         File::create(path).map_err(|error| format!("The stem could not be written: {error}"))?;
+    encode_stereo_wav(&file, left, right)
+}
+
+/// Écrit un WAV entier 16 bits à 44,1 kHz, entrelacé.
+fn encode_stereo_wav(file: &File, left: &[f32], right: &[f32]) -> Result<(), String> {
     let mut writer = BufWriter::new(file);
 
     let frames = left.len().min(right.len());
@@ -798,6 +845,34 @@ mod tests {
         assert!(worst < 1e-4, "écart maximal de {worst}");
     }
 
+    #[test]
+    #[ignore = "demande onnxruntime.dll et le modèle dans src-tauri/resources"]
+    fn separating_a_reused_clip_number_never_changes_the_first_pair() {
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let runtime = resources.join("onnxruntime.dll");
+        let model = resources.join("models/open-unmix-vocals-fp16.onnx");
+        let root = std::env::temp_dir().join(format!("mixcanvas-pairs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let separate = |name: &str, samples: &[f32]| {
+            let source = root.join(name);
+            write_stereo_wav(&source, samples, samples).unwrap();
+            separate_track(&source, &runtime, &model, &root, None, "clip-1", |_| {}).unwrap()
+        };
+        let first = separate("a.wav", &chirp(44_100));
+        let vocals = std::fs::read(&first.vocals.path).unwrap();
+        let music = std::fs::read(&first.instrumental.path).unwrap();
+        let second = separate("b.wav", &chirp(88_200));
+        let unchanged = std::fs::read(&first.vocals.path).unwrap() == vocals
+            && std::fs::read(&first.instrumental.path).unwrap() == music;
+        let distinct = first.vocals.path != second.vocals.path
+            && first.instrumental.path != second.instrumental.path;
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            unchanged && distinct,
+            "unchanged={unchanged}, distinct={distinct}"
+        );
+    }
+
     /// Sépare pour de vrai, avec la bibliothèque et le modèle du dépôt.
     ///
     /// Ignoré par défaut : `check` doit passer sur une machine qui n'a pas
@@ -836,9 +911,9 @@ mod tests {
         )
         .expect("la séparation devrait aboutir");
 
-        assert!(files.vocals.is_file(), "la voix devrait exister");
+        assert!(files.vocals.path.is_file(), "la voix devrait exister");
         assert!(
-            files.instrumental.is_file(),
+            files.instrumental.path.is_file(),
             "l'instrumental devrait exister"
         );
         assert!(!seen.is_empty(), "la progression devrait être rapportée");
@@ -847,7 +922,7 @@ mod tests {
             "la progression devrait finir à un : {seen:?}"
         );
         // Deux fichiers de même durée que l'entrée, et non deux fichiers vides.
-        for path in [&files.vocals, &files.instrumental] {
+        for path in [&files.vocals.path, &files.instrumental.path] {
             let written = std::fs::metadata(path)
                 .expect("le stem devrait être lisible")
                 .len();
@@ -901,8 +976,8 @@ mod tests {
             let decoder = open_audio_decoder(path).expect("le stem devrait se relire");
             decoder.collect()
         };
-        let voix = lire(&files.vocals);
-        let instrumental = lire(&files.instrumental);
+        let voix = lire(&files.vocals.path);
+        let instrumental = lire(&files.instrumental.path);
         println!(
             "voix : {} échantillons, instrumental : {}",
             voix.len(),

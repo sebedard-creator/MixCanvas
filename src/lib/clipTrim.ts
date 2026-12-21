@@ -254,6 +254,8 @@ export function loopForEdge(
 /** Un tour de boucle, tel qu'il se dessine dans la boîte du clip. */
 export interface LoopTurn {
   key: string;
+  sourceStartBeat: number;
+  sourceEndBeat: number;
   offsetPx: number;
   widthPx: number;
   trimStartBeats: number;
@@ -262,7 +264,8 @@ export interface LoopTurn {
 }
 
 /**
- * Les tours à dessiner, du premier au dernier.
+ * Les tours à dessiner. La fenêtre éventuelle est en temps source, même
+ * pour les clips libres ; le rognage reste celui du motif, jamais de la vue.
  *
  * Miroir de `loop_tiles` dans `src-tauri/src/timeline.rs`, et il doit le
  * rester : ce qu'on voit et ce qu'on entend sont deux lectures du même
@@ -271,10 +274,16 @@ export interface LoopTurn {
  * Un clip sans boucle rend un seul tour — le clip lui-même — pour que l'appelant
  * n'ait pas deux chemins à écrire.
  */
-export function loopTurns(clip: LoopableClip, pixelsPerBeat: number): LoopTurn[] {
+export function loopTurns(
+  clip: LoopableClip,
+  pixelsPerBeat: number,
+  window?: { fromBeat: number; toBeat: number },
+): LoopTurn[] {
   const width = clip.visualEndBeat - clip.visualStartBeat;
   const plain: LoopTurn = {
     key: "body",
+    sourceStartBeat: clip.visualStartBeat,
+    sourceEndBeat: clip.visualEndBeat,
     offsetPx: 0,
     widthPx: Math.max(1, width * pixelsPerBeat),
     trimStartBeats: clip.trimStartBeats,
@@ -284,10 +293,16 @@ export function loopTurns(clip: LoopableClip, pixelsPerBeat: number): LoopTurn[]
 
   const body = loopBody(clip);
   const bodyBeats = body.endBeat - body.startBeat;
-  if (!clip.looping || !(bodyBeats > 0) || !Number.isFinite(bodyBeats)) return [plain];
+  if (!clip.looping || !(bodyBeats > 1e-3) || !Number.isFinite(bodyBeats)) return [plain];
 
-  const first = -Math.ceil(clip.loopLeadBeats / bodyBeats);
-  const last = Math.ceil(clip.loopTailBeats / bodyBeats);
+  // Keep one neighbour on either side to cover floating point boundaries.
+  // These are absolute motif indices; key and source position survive scroll.
+  let first = -Math.ceil(clip.loopLeadBeats / bodyBeats);
+  let last = Math.ceil(clip.loopTailBeats / bodyBeats);
+  if (window) {
+    first = Math.max(first, Math.floor((window.fromBeat - body.startBeat) / bodyBeats) - 1);
+    last = Math.min(last, Math.floor((window.toBeat - body.startBeat) / bodyBeats) + 1);
+  }
 
   const turns: LoopTurn[] = [];
   for (let turn = first; turn <= last; turn += 1) {
@@ -295,32 +310,25 @@ export function loopTurns(clip: LoopableClip, pixelsPerBeat: number): LoopTurn[]
     const headCut = Math.max(0, clip.visualStartBeat - startBeat);
     const tailCut = Math.max(0, startBeat + bodyBeats - clip.visualEndBeat);
     const duration = bodyBeats - headCut - tailCut;
-    // Un reste plus court qu'un millième de temps ne se voit pas et coûterait
-    // un canvas.
-    if (duration <= 1e-3) continue;
+    if (duration <= 1e-3) continue; // As in Rust loop_tiles.
+
+    // Compute the shared edge from the absolute index, even when the next
+    // tile is outside the window. Never stretch the last visible turn.
+    const sourceStartBeat = Math.max(clip.visualStartBeat, startBeat);
+    const nextBeat = body.startBeat + (turn + 1) * bodyBeats;
+    const sourceEndBeat = clip.visualEndBeat - nextBeat <= 1e-3 ? clip.visualEndBeat : nextBeat;
+    const left = Math.round((sourceStartBeat - clip.visualStartBeat) * pixelsPerBeat);
+    const right = Math.round((sourceEndBeat - clip.visualStartBeat) * pixelsPerBeat);
     turns.push({
       key: `turn-${turn}`,
-      offsetPx: (startBeat + headCut - clip.visualStartBeat) * pixelsPerBeat,
-      widthPx: Math.max(1, duration * pixelsPerBeat),
+      sourceStartBeat,
+      sourceEndBeat,
+      offsetPx: left,
+      widthPx: Math.max(1, right - left),
       trimStartBeats: clip.trimStartBeats + headCut,
       trimEndBeats: clip.trimEndBeats + tailCut,
       durationBeats: duration,
     });
   }
-  if (turns.length === 0) return [plain];
-
-  /* Les tours sont ramenés sur la grille de pixels.
-     Chaque bord est arrondi, et la largeur se déduit du bord suivant plutôt
-     que d'être arrondie pour elle-même : deux arrondis indépendants laissent
-     un pixel de vide ou de recouvrement à la couture. Un bord fractionnaire
-     ferait aussi ré-échantillonner l'image du tour à chaque trame pendant la
-     lecture, chacun à sa propre fraction — la waveform se mettait à danser. */
-  const right = clip.visualEndBeat - clip.visualStartBeat;
-  return turns.map((entry, index) => {
-    const from = Math.round(entry.offsetPx);
-    const next = index + 1 < turns.length
-      ? Math.round(turns[index + 1].offsetPx)
-      : Math.round(right * pixelsPerBeat);
-    return { ...entry, offsetPx: from, widthPx: Math.max(1, next - from) };
-  });
+  return turns;
 }

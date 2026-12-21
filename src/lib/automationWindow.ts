@@ -13,6 +13,27 @@
  * passe vraiment.
  */
 
+/** Index only references. Neither sorting a Draw nor moving the viewport
+ * may reorder the original DSP nodes or the manual buttons. */
+export function indexAutomation<T extends { beat: number; drawGroupId: number | null }>(
+  nodes: readonly T[],
+) {
+  const manual: T[] = [];
+  const byDraw = new Map<number, T[]>();
+  for (const node of nodes) {
+    const id = node.drawGroupId;
+    if (id === null) {
+      manual.push(node);
+      continue;
+    }
+    const group = byDraw.get(id);
+    if (group) group.push(node);
+    else byDraw.set(id, [node]);
+  }
+  for (const group of byDraw.values()) group.sort((a, b) => a.beat - b.beat);
+  return { manual, byDraw };
+}
+
 /**
  * La tranche de `sorted` qui couvre `[fromBeat, toBeat]`, débordée d'un nœud.
  *
@@ -31,16 +52,23 @@ export function nodesAcross<T extends { beat: number }>(
   }
 
   // Le dernier nœud à gauche de la fenêtre, ou le premier de tous.
-  let start = 0;
-  while (start + 1 < sorted.length && sorted[start + 1].beat <= fromBeat) {
-    start += 1;
+  let low = 0, high = sorted.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (sorted[mid].beat <= fromBeat) low = mid + 1;
+    else high = mid;
   }
+  const start = Math.max(0, low - 1);
 
   // Le premier nœud à droite de la fenêtre, ou le dernier de tous.
-  let end = sorted.length - 1;
-  while (end > start && sorted[end - 1].beat >= toBeat) {
-    end -= 1;
+  low = start;
+  high = sorted.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (sorted[mid].beat < toBeat) low = mid + 1;
+    else high = mid;
   }
+  const end = low;
 
   return start === 0 && end === sorted.length - 1 ? sorted : sorted.slice(start, end + 1);
 }
@@ -48,19 +76,22 @@ export function nodesAcross<T extends { beat: number }>(
 /**
  * Les beats visibles, avec la marge que le découpage grossier de la vue exige.
  *
- * `viewBeat` est le centre de la fenêtre. La marge est donnée en pixels parce
- * que c'est ainsi qu'on la connaît : c'est de combien la vue peut glisser avant
- * qu'un rendu la remette à jour.
+ * Même bord gauche en pixels de contenu que les waveforms. Il est négatif
+ * lorsque le début du mix est à droite du bord de la fenêtre. En vue
+ * d’ensemble ce bord reste fixe, quelle que soit la position de lecture.
  */
 export function visibleBeatRange(
-  viewBeat: number,
+  visibleFromPx: number,
   pixelsPerBeat: number,
   viewportWidth: number,
   marginPx: number,
 ): { fromBeat: number; toBeat: number } {
-  if (!(pixelsPerBeat > 0) || !(viewportWidth > 0) || !Number.isFinite(viewBeat)) {
+  if (!(pixelsPerBeat > 0) || !(viewportWidth > 0) || !Number.isFinite(visibleFromPx)) {
     return { fromBeat: Number.NEGATIVE_INFINITY, toBeat: Number.POSITIVE_INFINITY };
   }
-  const halfBeats = (viewportWidth / 2 + Math.max(0, marginPx)) / pixelsPerBeat;
-  return { fromBeat: viewBeat - halfBeats, toBeat: viewBeat + halfBeats };
+  const margin = Math.max(0, marginPx);
+  return {
+    fromBeat: (visibleFromPx - margin) / pixelsPerBeat,
+    toBeat: (visibleFromPx + viewportWidth + margin) / pixelsPerBeat,
+  };
 }

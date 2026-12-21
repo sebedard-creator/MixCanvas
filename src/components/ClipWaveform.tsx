@@ -23,7 +23,7 @@ interface ClipWaveformProps {
   durationBeats?: number;
   /**
    * Où commence la fenêtre à l'écran, en pixels comptés depuis le début de la
-   * partie dessinée du clip. Négatif quand le clip déborde à gauche.
+   * partie dessinée du clip. Négatif quand le clip commence à droite de ce bord.
    */
   visibleFromPx: number;
   /** La largeur visible, en pixels. */
@@ -213,7 +213,9 @@ export const ClipWaveform = memo(function ClipWaveform({
    * Le bitmap fait donc exactement la taille à laquelle il sera posé, et le
    * dessin s'y étale lui-même.
    */
-  const pixelWidth = Math.max(1, Math.round(window?.widthPx ?? 0));
+  // Le conteneur du tour masque la fraction au-delà du clip. Arrondir vers
+  // le haut évite de laisser son dernier pixel à découvert au zoom fractionnaire.
+  const pixelWidth = Math.max(1, Math.ceil(window?.widthPx ?? 0));
 
   useLayoutEffect(() => {
     const element = canvas.current;

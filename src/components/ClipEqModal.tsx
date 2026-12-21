@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
+import { ClipEqSession, finalClipEq } from "../lib/clipEqSession";
 import { TimelineClip, ClipEqSettings } from "../timeline/types";
 import {
   CLIP_EQ_GAIN_MAX_DB,
@@ -15,12 +16,9 @@ import {
 
 interface ClipEqModalProps {
   clip: TimelineClip;
-  onClose: () => void;
-  onSave: (clipId: number, eqSettings: ClipEqSettings) => void;
+  onClose: (clip: TimelineClip, changed: ClipEqSettings | null) => void;
+  onSave: (clipId: number, eqSettings: ClipEqSettings) => Promise<ClipEqSettings>;
 }
-
-/** Delay before a slider gesture reaches SQLite and the audio engine. */
-const LIVE_SAVE_DEBOUNCE_MS = 200;
 
 const MIN_FREQ = CLIP_EQ_MIN_FREQ_HZ;
 const MAX_FREQ = CLIP_EQ_MAX_FREQ_HZ;
@@ -127,57 +125,39 @@ export const ClipEqModal: React.FC<ClipEqModalProps> = ({ clip, onClose, onSave 
   const [activeDrag, setActiveDrag] = useState<"hp" | "lp" | "peak" | "peak2" | null>(null);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const isFirstRender = useRef(true);
+  const [closing, setClosing] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  // `onSave` is read through a ref so it never appears in the live-save effect's
-  // dependencies. It used to: the parent rebuilt the callback on every timeline
-  // snapshot, so each save re-fired the effect that produced it — an endless
-  // write loop that also flooded the undo history.
-  const saveRef = useRef(onSave);
-  saveRef.current = onSave;
+  // App keys this modal by clip ID. One session survives parent renders and
+  // the StrictMode setup/cleanup cycle, but never crosses into another clip.
+  const [session] = useState(() => new ClipEqSession(
+    clip.eqSettings,
+    async (settings) => {
+      const saved = await onSave(clip.id, settings);
+      setSaveError(null);
+      return saved;
+    },
+    (changed) => onClose(clip, changed),
+    (error) => {
+      setClosing(false);
+      setSaveError(error instanceof Error ? error.message : String(error));
+    },
+  ));
 
-  // Sync state if clip changes
+  const settings = useMemo(() => sanitizeClipEq({
+    highPassHz: hpHz, lowPassHz: lpHz, peakHz, peakGainDb, peakQ,
+    peak2Hz, peak2GainDb, peak2Q, gainDb, enabled,
+  }), [hpHz, lpHz, peakHz, peakGainDb, peakQ, peak2Hz, peak2GainDb, peak2Q, gainDb, enabled]);
+
   useEffect(() => {
-    const s = sanitizeClipEq(clip.eqSettings);
-    isFirstRender.current = true;
-    setHpHz(s.highPassHz);
-    setLpHz(s.lowPassHz);
-    setPeakHz(s.peakHz ?? 1000);
-    setPeakGainDb(s.peakGainDb ?? 0);
-    setPeakQ(s.peakQ ?? 1.0);
-    setPeak2Hz(s.peak2Hz ?? 3000);
-    setPeak2GainDb(s.peak2GainDb ?? 0);
-    setPeak2Q(s.peak2Q ?? 1.0);
-    setGainDb(s.gainDb ?? 0);
-    setEnabled(s.enabled ?? true);
-  }, [clip]);
+    session.schedule(settings);
+    return () => session.cancelPending();
+  }, [session, settings]);
 
-  // Live audio update. Debounced so that dragging a slider does not rewrite
-  // SQLite and rebuild the whole playback plan on every pointer sample.
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return undefined;
-    }
-    const timer = window.setTimeout(() => {
-      saveRef.current(
-        clip.id,
-        sanitizeClipEq({
-          highPassHz: hpHz,
-          lowPassHz: lpHz,
-          peakHz,
-          peakGainDb,
-          peakQ,
-          peak2Hz,
-          peak2GainDb,
-          peak2Q,
-          gainDb,
-          enabled,
-        }),
-      );
-    }, LIVE_SAVE_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [clip.id, hpHz, lpHz, peakHz, peakGainDb, peakQ, peak2Hz, peak2GainDb, peak2Q, gainDb, enabled]);
+  const close = () => {
+    setClosing(true);
+    void session.close(finalClipEq(settings, gainDraft));
+  };
 
   const handleReset = () => {
     setHpHz(DEFAULT_CLIP_EQ.highPassHz);
@@ -273,8 +253,9 @@ export const ClipEqModal: React.FC<ClipEqModalProps> = ({ clip, onClose, onSave 
   const gridFreqs = [50, 100, 250, 500, 1000, 2500, 5000, 10000];
 
   return (
-    <div className="clip-eq-modal-backdrop" onClick={onClose}>
-      <div className="clip-eq-modal-dialog" onClick={(e) => e.stopPropagation()}>
+    <div className="clip-eq-modal-backdrop" onClick={close}>
+      <div className="clip-eq-modal-dialog" role="dialog" aria-modal="true" aria-label="Clip EQ"
+        aria-busy={closing} inert={closing} onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div className="clip-eq-modal-header">
           <div className="clip-eq-title-group">
@@ -283,7 +264,7 @@ export const ClipEqModal: React.FC<ClipEqModalProps> = ({ clip, onClose, onSave 
               {clip.fileName}
             </span>
           </div>
-          <button className="clip-eq-close-btn" onClick={onClose} aria-label="Close" title="Close EQ window">
+          <button className="clip-eq-close-btn" onClick={close} aria-label="Close" title="Close EQ window">
             ✕
           </button>
         </div>
@@ -718,6 +699,11 @@ export const ClipEqModal: React.FC<ClipEqModalProps> = ({ clip, onClose, onSave 
         </div>
 
         {/* Toolbar & Action Footer */}
+        {saveError !== null && (
+          <div role="alert">
+            Could not save EQ: {saveError} Close again to retry, or discard unsaved changes.
+          </div>
+        )}
         <div className="clip-eq-footer">
           <div className="clip-eq-presets">
             <button
@@ -733,8 +719,16 @@ export const ClipEqModal: React.FC<ClipEqModalProps> = ({ clip, onClose, onSave 
           </div>
 
           <div className="clip-eq-actions">
-            <button className="clip-eq-btn clip-eq-btn--save" onClick={onClose} title="Close EQ settings window">
-              Close
+            {saveError !== null && (
+              <button className="clip-eq-preset-btn" onClick={() => {
+                setClosing(true);
+                void session.close(null);
+              }}>
+                Discard unsaved changes
+              </button>
+            )}
+            <button className="clip-eq-btn clip-eq-btn--save" onClick={close} title="Close EQ settings window">
+              {closing ? "Saving…" : "Close"}
             </button>
           </div>
         </div>

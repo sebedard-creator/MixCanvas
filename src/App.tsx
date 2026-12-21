@@ -5,7 +5,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { BeatgridEditor } from "./components/BeatgridEditor";
+import { BeatgridRequests, loadGridPreview } from "./lib/beatgridRequests";
 import { ClipEqModal } from "./components/ClipEqModal";
+import { applyClipEqSession } from "./lib/clipEqSession";
 import { LibraryPanel } from "./components/LibraryPanel";
 import { TimelinePanel } from "./components/TimelinePanel";
 import { formatDuration } from "./lib/formatDuration";
@@ -14,7 +16,8 @@ import {
   formatAnalysisSummary,
   formatImportSummary,
 } from "./lib/formatImportSummary";
-import { createLiveTransport } from "./lib/liveTransport";
+import { acceptTransportPoll, createLiveTransport } from "./lib/liveTransport";
+import { libraryDisplayName } from "./lib/libraryDisplayName";
 import type { PlayedEffect } from "./lib/mixEffects";
 import { UNDO_HISTORY_LIMIT, UndoRedoHistory } from "./lib/undoRedo";
 import {
@@ -47,7 +50,7 @@ import type { LibraryPointerDrag } from "./lib/timelinePointerDrag";
 import { snapTimelineBeat } from "./lib/timelineSnap";
 import { resolveLaneShortcut, resolveSpaceTarget, shouldCaptureTimelineSpace } from "./lib/timelineShortcut";
 import { clipToSplit } from "./lib/laneTarget";
-import { ANALYSIS_ALGORITHM_VERSION } from "./library/types";
+import { applyAnalysisProgress, needsAnalysisUpgrade } from "./lib/analysisJobs";
 import type {
   AnalysisBatchResult,
   AnalysisProgress,
@@ -59,6 +62,7 @@ import type {
   SidechainRole,
   TimelineClip,
   TimelineInsertion,
+  TimelineEdit,
   TimelineSnapshot,
   TimelineTransportSnapshot,
 } from "./timeline/types";
@@ -112,6 +116,7 @@ const EMPTY_TIMELINE_TRANSPORT: TimelineTransportSnapshot = {
   meterLeft: 0,
   meterRight: 0,
   meterOverload: false,
+  meterReduction: false,
 };
 
 function errorMessage(error: unknown): string {
@@ -165,6 +170,8 @@ function App() {
     [liveTransport],
   );
   const [libraryBusy, setLibraryBusy] = useState(false);
+  // Native drops can arrive before React disables the library controls.
+  const importing = useRef(false);
   const [timelineBusy, setTimelineBusy] = useState(false);
   const [timelinePreparing, setTimelinePreparing] = useState(false);
   /**
@@ -181,7 +188,13 @@ function App() {
      controls show which one it is. */
   const [selectedLane, setSelectedLane] = useState(0);
   const [analysisBusy, setAnalysisBusy] = useState(false);
-  const [gridBusy, setGridBusy] = useState(false);
+  const activeAnalysis = useRef<string | null>(null);
+  const analysisSequence = useRef(0);
+  const sessionEpoch = useRef(0);
+  const [gridWriteBusy, setGridWriteBusy] = useState(false);
+  const [gridPreviewPending, setGridPreviewPending] = useState<"preview" | null>(null);
+  const [gridPreview] = useState(() => new BeatgridRequests<"preview">(setGridPreviewPending));
+  const gridBusy = gridWriteBusy || gridPreviewPending !== null;
   const [editingTrackId, setEditingTrackId] = useState<number | null>(null);
   const [editingClipEq, setEditingClipEq] = useState<TimelineClip | null>(null);
   const [previewingTrackId, setPreviewingTrackId] = useState<number | null>(null);
@@ -264,11 +277,6 @@ function App() {
      window key listeners on every click inside the timeline. */
   const selectedLaneRef = useRef(selectedLane);
   selectedLaneRef.current = selectedLane;
-  /* Le transport se rafraîchit vingt fois par seconde. Lu par une référence,
-     il n'entraîne pas `seekTimeline` — et donc tout le panneau — dans son
-     rythme. */
-  const timelineTransportRef = useRef(timelineTransport);
-  timelineTransportRef.current = timelineTransport;
   /**
    * L'historique ne garde pas les waveforms.
    *
@@ -290,6 +298,7 @@ function App() {
     })),
   );
   const historyBusy = useRef(false);
+  const pendingEdits = useRef(0);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
@@ -298,22 +307,58 @@ function App() {
     setCanRedo(history.current.canRedo);
   }, []);
 
+  const finishHistoryChange = useCallback((discarded: TimelineSnapshot[], next: TimelineSnapshot) => {
+    syncHistoryFlags();
+    if (!discarded.length) return;
+    // N'envoyer que les références écartées, jamais une purge globale qui
+    // pourrait invalider le résultat d'une autre commande encore en vol.
+    const unused = new Set<string>();
+    for (const state of discarded) {
+      for (const clip of state.clips) {
+        if (clip.mediaRevision) unused.add(clip.mediaRevision);
+      }
+    }
+    for (const state of [next, ...history.current.entries()]) {
+      for (const clip of state.clips) {
+        if (clip.mediaRevision) unused.delete(clip.mediaRevision);
+      }
+      if (!unused.size) return;
+    }
+    void invoke("release_history_media", { revisions: [...unused] }).catch((error) => {
+      console.warn("Could not release unused history metadata", error);
+    });
+  }, [syncHistoryFlags]);
+
+  // Audio can stop after a successful write. The warning belongs to the
+  // command response, not to the undoable snapshot.
+  const syncEditPlayback = useCallback((result: TimelineEdit<unknown>) => {
+    if (result.transport) publishTransport(result.transport);
+    if (result.playbackError) setError(result.playbackError);
+  }, [publishTransport]);
+
+  const recordEdit = useCallback((previous: TimelineSnapshot, next: TimelineSnapshot) => {
+    timelineRef.current = next;
+    finishHistoryChange(history.current.push(previous), next);
+    setTimeline(next);
+  }, [finishHistoryChange]);
+
   /**
    * Runs a timeline mutation and records the previous state only once the
    * backend accepted it, so a rejected edit never leaves an undo step that
    * restores the state the project is already in.
    */
   const runTimelineEdit = useCallback(async (
-    edit: () => Promise<TimelineSnapshot>,
+    edit: () => Promise<TimelineEdit>,
     onFailure?: () => Promise<unknown>,
   ): Promise<boolean> => {
+    if (historyBusy.current) return false;
+    pendingEdits.current++;
     const previousSnapshot = timelineRef.current;
     setError(null);
     try {
-      const snapshot = await edit();
-      history.current.push(previousSnapshot);
-      syncHistoryFlags();
-      setTimeline(snapshot);
+      const result = await edit();
+      recordEdit(previousSnapshot, result.snapshot);
+      syncEditPlayback(result);
       return true;
     } catch (editError) {
       setError(errorMessage(editError));
@@ -325,47 +370,56 @@ function App() {
         }
       }
       return false;
+    } finally {
+      pendingEdits.current--;
     }
-  }, [syncHistoryFlags]);
+  }, [recordEdit, syncEditPlayback]);
 
-  const restoreHistorySnapshot = useCallback(async (
-    take: (current: TimelineSnapshot) => TimelineSnapshot | null,
-  ) => {
-    if (historyBusy.current) return;
-    const target = take(timelineRef.current);
-    if (!target) return;
+  const restoreHistorySnapshot = useCallback(async (direction: "undo" | "redo") => {
+    if (historyBusy.current || pendingEdits.current || importing.current || activeAnalysis.current || timelineBusy || gridBusy || editingClipEq) return;
     historyBusy.current = true;
-    syncHistoryFlags();
     setError(null);
     try {
-      const restored = await invoke<TimelineSnapshot>("restore_timeline_snapshot", {
-        snapshot: target,
-      });
-      setTimeline(restored);
-      setLibrary(await invoke<LibraryTrack[]>("list_library_tracks"));
-      publishTransport(
-        await invoke<TimelineTransportSnapshot>("timeline_transport_snapshot"),
+      const restored = await history.current.restore(direction, timelineRef.current, (snapshot) =>
+        invoke<TimelineEdit>(
+          "restore_timeline_snapshot", { snapshot },
+        ),
       );
+      if (!restored) return;
+      sessionEpoch.current++;
+      timelineRef.current = restored.snapshot;
+      setTimeline(restored.snapshot);
+      syncHistoryFlags();
+      syncEditPlayback(restored);
+      setLibrary(await invoke<LibraryTrack[]>("list_library_tracks"));
+      if (!restored.transport) {
+        publishTransport(await invoke<TimelineTransportSnapshot>("timeline_transport_snapshot"));
+      }
     } catch (restoreError) {
       setError(errorMessage(restoreError));
     } finally {
       historyBusy.current = false;
     }
-  }, [syncHistoryFlags]);
+  }, [editingClipEq, gridBusy, publishTransport, syncEditPlayback, syncHistoryFlags, timelineBusy]);
 
   const handleUndo = useCallback(
-    () => restoreHistorySnapshot((current) => history.current.undo(current)),
+    () => restoreHistorySnapshot("undo"),
     [restoreHistorySnapshot],
   );
 
   const handleRedo = useCallback(
-    () => restoreHistorySnapshot((current) => history.current.redo(current)),
+    () => restoreHistorySnapshot("redo"),
     [restoreHistorySnapshot],
   );
 
   useEffect(() => {
+    const unlisten = listen<string>("timeline-read-warning", ({ payload }) => setError(payload));
+    return () => { void unlisten.then((stop) => stop()); };
+  }, []);
+
+  useEffect(() => {
     const unlisten = listen<number>("bounce-progress", (event) => {
-      setBounceProgress(event.payload);
+      setBounceProgress((current) => current === null ? null : Math.max(current, event.payload));
     });
     return () => {
       void unlisten.then((stop) => stop());
@@ -374,7 +428,7 @@ function App() {
 
   useEffect(() => {
     const unlisten = listen<number>("stems-progress", (event) => {
-      setStemProgress(event.payload);
+      setStemProgress((current) => current === null ? null : Math.max(current, event.payload));
     });
     return () => {
       void unlisten.then((stop) => stop());
@@ -385,7 +439,7 @@ function App() {
   // zéro du début à la fin — le rendu avançait, l'affichage disait le contraire.
   useEffect(() => {
     const unlisten = listen<number>("bake-progress", (event) => {
-      setStemProgress(event.payload);
+      setStemProgress((current) => current === null ? null : Math.max(current, event.payload));
     });
     return () => {
       void unlisten.then((stop) => stop());
@@ -406,10 +460,9 @@ function App() {
    */
   useEffect(() => {
     const unlisten = listen<AnalysisProgress>("analysis-track", (event) => {
-      const { track, done, total } = event.payload;
-      setLibrary((current) =>
-        current.map((existing) => (existing.id === track.id ? track : existing)),
-      );
+      const { requestId, done, total } = event.payload;
+      if (requestId !== activeAnalysis.current) return;
+      setLibrary((current) => applyAnalysisProgress(current, activeAnalysis.current, event.payload));
       setLibraryMessage(formatAnalysisProgress(done, total));
     });
     return () => {
@@ -441,71 +494,52 @@ function App() {
     return () => window.removeEventListener("keydown", handleUndoRedoShortcuts);
   }, [handleUndo, handleRedo]);
 
-  /**
-   * L'état de la timeline avant qu'on ouvre l'EQ, gardé pour l'annulation.
-   *
-   * Un réglage d'EQ est **un** geste, du premier curseur touché à la fermeture
-   * de la fenêtre. L'historique doit en garder une entrée, pas une par palier.
-   */
-  const clipEqUndoBase = useRef<TimelineSnapshot | null>(null);
-
-  /**
-   * La sauvegarde vivante, qui ne passe pas par React.
-   *
-   * Elle ne sert qu'à une chose : que le moteur entende le réglage pendant
-   * qu'on le fait. Elle passait par `runTimelineEdit`, donc par un
-   * `setTimeline` qui re-rend `TimelinePanel` en entier — le composant le plus
-   * cher de l'application — et par un `push` dans l'historique. Toutes les deux
-   * cents millisecondes pendant qu'on tire un curseur : le curseur saccadait à
-   * ce rythme-là, et trois secondes de réglage effaçaient quinze niveaux
-   * d'annulation.
-   *
-   * Rien de tout cela n'était nécessaire. La fenêtre couvre la timeline, et la
-   * seule chose que le réglage y change est un point à côté du mot EQ. La
-   * timeline est donc relue une seule fois, à la fermeture, avec l'entrée
-   * d'historique qui va avec.
-   */
+  const clipEqRevision = useRef(0);
+  // Live writes refresh the engine, never the full React timeline or its history.
   const saveClipEq = useCallback(async (clipId: number, eqSettings: ClipEqSettings) => {
-    if (clipEqUndoBase.current === null) {
-      clipEqUndoBase.current = timelineRef.current;
-    }
-    try {
-      await invoke<TimelineSnapshot>("save_clip_eq", { clipId, eqSettings });
-    } catch (eqError) {
-      setError(errorMessage(eqError));
-    }
-  }, []);
+    const result = await invoke<TimelineEdit<ClipEqSettings>>("save_clip_eq", { clipId, eqSettings });
+    if (result.playbackError) syncEditPlayback(result);
+    const accepted = result.snapshot;
+    if (!accepted) throw new Error("Could not confirm the saved clip EQ.");
+    clipEqRevision.current++;
+    return accepted;
+  }, [syncEditPlayback]);
 
-  /** Ferme l'EQ : une seule lecture, une seule entrée d'historique. */
-  const finishClipEq = useCallback(async () => {
-    const base = clipEqUndoBase.current;
-    clipEqUndoBase.current = null;
-    setEditingClipEq(null);
-    if (base === null) return;
-    try {
-      const snapshot = await invoke<TimelineSnapshot>("timeline_snapshot");
-      history.current.push(base);
-      syncHistoryFlags();
-      setTimeline(snapshot);
-    } catch (eqError) {
-      setError(errorMessage(eqError));
+  const finishClipEq = useCallback((clip: TimelineClip, changed: ClipEqSettings | null) => {
+    // Keep waveform backfills and other updates received while the modal was
+    // open. Only the EQ differs between the two sides of this Undo step.
+    const current = timelineRef.current;
+    const next = applyClipEqSession(current, clip, changed);
+    if (next) {
+      if (changed) recordEdit(next.previous, next.snapshot);
+      else setTimeline(next.snapshot);
     }
-  }, [syncHistoryFlags]);
+    setEditingClipEq(null);
+  }, [recordEdit]);
 
   const refreshTimeline = useCallback(async () => {
-    const snapshot = await invoke<TimelineSnapshot>("timeline_snapshot");
-    setTimeline(snapshot);
-    return snapshot;
+    const epoch = sessionEpoch.current;
+    // A waveform refresh started before the final EQ write must not put
+    // the previous gain back on screen when it returns after the close.
+    for (;;) {
+      const revision = clipEqRevision.current;
+      const snapshot = await invoke<TimelineSnapshot>("timeline_snapshot");
+      if (sessionEpoch.current !== epoch) return snapshot;
+      if (revision !== clipEqRevision.current) continue;
+      setTimeline(snapshot);
+      return snapshot;
+    }
   }, []);
 
   const backfillLibraryWaveforms = useCallback(async () => {
+    const epoch = sessionEpoch.current;
     try {
       const savedCount = await invoke<number>("backfill_library_waveforms");
-      if (savedCount > 0) {
+      if (savedCount > 0 && sessionEpoch.current === epoch) {
         await refreshTimeline();
       }
     } catch (waveformError) {
-      setError(errorMessage(waveformError));
+      if (sessionEpoch.current === epoch) setError(errorMessage(waveformError));
     }
   }, [refreshTimeline]);
 
@@ -513,6 +547,7 @@ function App() {
     let cancelled = false;
 
     const loadInitialState = async () => {
+      const epoch = sessionEpoch.current;
       try {
         const [tracks, timelineSnapshot, transportSnapshot, preferences] = await Promise.all([
           invoke<LibraryTrack[]>("list_library_tracks"),
@@ -534,14 +569,12 @@ function App() {
           setMasteringEnabled(preferences[MASTERING_ENABLED_PREFERENCE] !== "0");
           setBounceFormat(parseBounceFormat(preferences[BOUNCE_FORMAT_PREFERENCE]));
           setNormalizeBeforeLimiter(parseBounceNormalize(preferences[BOUNCE_NORMALIZE_PREFERENCE]));
+          if (sessionEpoch.current !== epoch) return;
           setLibrary(tracks);
           setTimeline(timelineSnapshot);
           publishTransport(transportSnapshot);
           const outdatedIds = tracks
-            .filter(
-              (track) =>
-                !track.isMissing && (track.analysisVersion ?? 0) < ANALYSIS_ALGORITHM_VERSION,
-            )
+            .filter(needsAnalysisUpgrade)
             .map((track) => track.id);
           if (outdatedIds.length > 0) {
             setPendingAnalysisUpgradeIds(outdatedIds);
@@ -607,12 +640,15 @@ function App() {
   );
 
   const analyzeLibraryTracks = useCallback(async (ids: number[]) => {
+    if (importing.current || activeAnalysis.current || historyBusy.current) return;
     if (ids.length === 0) {
       setLibraryMessage("No tracks available for analysis.");
       return;
     }
 
     const requestedIds = new Set(ids);
+    const requestId = `${Date.now()}-${++analysisSequence.current}`;
+    activeAnalysis.current = requestId;
     setAnalysisBusy(true);
     setError(null);
     setLibraryMessage(null);
@@ -625,24 +661,30 @@ function App() {
     );
 
     try {
-      const result = await invoke<AnalysisBatchResult>("analyze_library_tracks", { ids });
+      const result = await invoke<AnalysisBatchResult>("analyze_library_tracks", { ids, requestId });
+      if (activeAnalysis.current !== requestId) return;
       setLibrary(result.tracks);
       await refreshTimeline();
-      setLibraryMessage(formatAnalysisSummary(result));
+      if (activeAnalysis.current === requestId) setLibraryMessage(formatAnalysisSummary(result));
     } catch (analysisError) {
+      if (activeAnalysis.current !== requestId) return;
       setError(errorMessage(analysisError));
       try {
-        setLibrary(await invoke<LibraryTrack[]>("list_library_tracks"));
+        const tracks = await invoke<LibraryTrack[]>("list_library_tracks");
+        if (activeAnalysis.current === requestId) setLibrary(tracks);
       } catch {
         // Le message d'analyse original est plus utile que l'échec du rafraîchissement.
       }
     } finally {
-      setAnalysisBusy(false);
+      if (activeAnalysis.current === requestId) {
+        activeAnalysis.current = null;
+        setAnalysisBusy(false);
+      }
     }
   }, [refreshTimeline]);
 
   useEffect(() => {
-    if (pendingAnalysisUpgradeIds.length === 0 || analysisBusy) {
+    if (pendingAnalysisUpgradeIds.length === 0 || analysisBusy || libraryBusy) {
       return;
     }
     const ids = pendingAnalysisUpgradeIds;
@@ -652,6 +694,7 @@ function App() {
     analysisBusy,
     analyzeLibraryTracks,
     backfillLibraryWaveforms,
+    libraryBusy,
     pendingAnalysisUpgradeIds,
   ]);
 
@@ -660,21 +703,32 @@ function App() {
       return;
     }
 
+    if (historyBusy.current || importing.current || activeAnalysis.current) {
+      setError("Wait for the current library operation to finish before importing.");
+      return;
+    }
+    const epoch = sessionEpoch.current;
+    importing.current = true;
     setLibraryBusy(true);
     setError(null);
     setLibraryMessage(null);
 
     try {
       const result = await invoke<LibraryImportResult>("import_library_paths", { paths });
+      if (epoch !== sessionEpoch.current) return;
+      importing.current = false;
       setLibrary(result.tracks);
       setLibraryMessage(formatImportSummary(result));
       if (result.addedTrackIds.length > 0) {
         await analyzeLibraryTracks(result.addedTrackIds);
       }
     } catch (importError) {
-      setError(errorMessage(importError));
+      if (epoch === sessionEpoch.current) setError(errorMessage(importError));
     } finally {
-      setLibraryBusy(false);
+      if (epoch === sessionEpoch.current) {
+        importing.current = false;
+        setLibraryBusy(false);
+      }
     }
   }, [analyzeLibraryTracks]);
 
@@ -796,42 +850,63 @@ function App() {
   );
 
   const removeLibraryTrack = useCallback(async (track: LibraryTrack) => {
+    if (historyBusy.current || importing.current || pendingEdits.current) return;
+    const usesTrack = (state: TimelineSnapshot) =>
+      state.clips.some((clip) => clip.libraryTrackId === track.id);
+    if (usesTrack(timelineRef.current)) {
+      setError("Remove this track’s clips from the timeline first.");
+      return;
+    }
+    const count = history.current.affectedBy(usesTrack).length;
+    if (count && !window.confirm(
+      `Remove “${libraryDisplayName(track)}” from the Library?\n\n` +
+      `This will discard ${count} Undo/Redo ${count === 1 ? "step" : "steps"}. Your audio file will stay on disk.`,
+    )) return;
+    historyBusy.current = true;
     setLibraryBusy(true);
     setError(null);
 
     try {
-      const tracks = await invoke<LibraryTrack[]>("remove_library_track", { id: track.id });
+      const tracks = await invoke<LibraryTrack[]>("remove_library_track", {
+        id: track.id, filePath: track.filePath,
+      });
+      finishHistoryChange(history.current.invalidate(usesTrack), timelineRef.current);
       setLibrary(tracks);
-      await refreshTimeline();
       setEditingTrackId((current) => (current === track.id ? null : current));
       setLibraryMessage(null);
     } catch (removeError) {
       setError(errorMessage(removeError));
     } finally {
+      historyBusy.current = false;
       setLibraryBusy(false);
     }
-  }, [refreshTimeline]);
+  }, [finishHistoryChange]);
 
   const setTrackTempoMatching = useCallback(async (trackId: number, enabled: boolean) => {
-    if (historyBusy.current) return;
-    historyBusy.current = true;
-    setGridBusy(true);
+    if (historyBusy.current || pendingEdits.current) return;
+    pendingEdits.current++;
+    setGridWriteBusy(true);
     try {
-      const edit = () => invoke<TimelineSnapshot>("set_track_tempo_matching", { id: trackId, enabled });
+      const edit = () => invoke<TimelineEdit>("set_track_tempo_matching", { id: trackId, enabled });
       if (timelineRef.current.clips.some((clip) => clip.libraryTrackId === trackId)) await runTimelineEdit(edit, refreshTimeline);
-      else { setError(null); setTimeline(await edit()); }
+      else {
+        setError(null);
+        const result = await edit();
+        setTimeline(result.snapshot);
+        syncEditPlayback(result);
+      }
       setLibrary(await invoke<LibraryTrack[]>("list_library_tracks"));
     } catch (tempoError) {
       setError(errorMessage(tempoError));
     } finally {
-      historyBusy.current = false;
-      setGridBusy(false);
+      pendingEdits.current--;
+      setGridWriteBusy(false);
     }
-  }, [refreshTimeline, runTimelineEdit]);
+  }, [refreshTimeline, runTimelineEdit, syncEditPlayback]);
 
   const saveBeatgridCorrection = useCallback(
     async (track: LibraryTrack, bpm: number, firstBeatMs: number) => {
-      setGridBusy(true);
+      setGridWriteBusy(true);
       setError(null);
 
       try {
@@ -851,7 +926,7 @@ function App() {
       } catch (gridError) {
         setError(errorMessage(gridError));
       } finally {
-        setGridBusy(false);
+        setGridWriteBusy(false);
       }
     },
     [refreshTimeline],
@@ -867,7 +942,7 @@ function App() {
    */
   const shiftTrackDownbeat = useCallback(
     async (trackId: number, beats: number) => {
-      setGridBusy(true);
+      setGridWriteBusy(true);
       setError(null);
       try {
         const tracks = await invoke<LibraryTrack[]>("shift_track_downbeat", {
@@ -885,7 +960,7 @@ function App() {
       } catch (shiftError) {
         setError(errorMessage(shiftError));
       } finally {
-        setGridBusy(false);
+        setGridWriteBusy(false);
       }
     },
     [refreshTimeline],
@@ -912,7 +987,7 @@ function App() {
    */
   const setClipTempoTarget = useCallback(async (clipId: number, bpm: number | null) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("set_timeline_clip_tempo_target", {
+      () => invoke<TimelineEdit>("set_timeline_clip_tempo_target", {
         clipId,
         targetBpm: bpm,
       }),
@@ -930,7 +1005,7 @@ function App() {
 
     try {
       const added = await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("add_timeline_clip", {
+        () => invoke<TimelineEdit>("add_timeline_clip", {
           libraryTrackId: trackId,
           anchorBeat: anchorBeat ?? null,
           lane: lane ?? null,
@@ -1066,20 +1141,57 @@ function App() {
     }
   }, [closeBounceOptions]);
 
-  const saveProject = useCallback(async () => {
-    const path = await save({ filters: [PROJECT_FILTER], defaultPath: "session.mixcanvas" });
-    if (!path) return;
+  const saveProject = useCallback(async (pack = false) => {
+    const path = pack
+      ? await open({ directory: true, multiple: false, title: "Pack project — choose an empty folder for the project and all audio" })
+      : await save({ filters: [PROJECT_FILTER], defaultPath: "session.mixcanvas" });
+    if (typeof path !== "string") return;
+    if (historyBusy.current || pendingEdits.current || importing.current || activeAnalysis.current) {
+      setError("Wait for the current operation to finish before saving.");
+      return;
+    }
+    historyBusy.current = true;
     setTimelineBusy(true);
     setError(null);
+    let stopProgress: (() => void) | undefined;
     try {
-      await invoke("save_project", { path });
-      setLibraryMessage(`Project saved to ${path}`);
+      if (pack) {
+        setLibraryMessage("Preparing project copy…");
+        stopProgress = await listen<[number, number]>("pack-progress", ({ payload: [current, total] }) => {
+          setLibraryMessage(`Copying and verifying audio ${current} of ${total}…`);
+        });
+        const packed = await invoke<string>("pack_project", { folder: path });
+        setLibraryMessage(`Project packed to ${packed}. Move the whole folder.`);
+      } else {
+        await invoke("save_project", { path });
+        setLibraryMessage(`Project saved to ${path}`);
+      }
     } catch (saveError) {
+      setLibraryMessage(null);
       setError(errorMessage(saveError));
     } finally {
+      stopProgress?.();
+      historyBusy.current = false;
       setTimelineBusy(false);
     }
   }, []);
+
+  // Invalider les retours JS seulement si la transaction native a réussi.
+  const replaceSession = useCallback((snapshot: TimelineSnapshot) => {
+    sessionEpoch.current++;
+    importing.current = false;
+    setLibraryBusy(false);
+    activeAnalysis.current = null;
+    setAnalysisBusy(false);
+    setPendingAnalysisUpgradeIds([]);
+    setEditingTrackId(null);
+    setLibraryMessage(null);
+    timelineRef.current = snapshot;
+    setTimeline(snapshot);
+    publishTransport(EMPTY_TIMELINE_TRANSPORT);
+    history.current.clear();
+    syncHistoryFlags();
+  }, [publishTransport, syncHistoryFlags]);
 
   /**
    * Ouvrir un projet remplace la session : l'historique d'annulation le suit.
@@ -1088,26 +1200,39 @@ function App() {
    */
   const loadProject = useCallback(async () => {
     const path = await open({ multiple: false, filters: [PROJECT_FILTER] });
-    if (typeof path !== "string") return;
+    if (typeof path !== "string" || historyBusy.current || pendingEdits.current) return;
+    historyBusy.current = true;
     setTimelineBusy(true);
     setError(null);
     try {
-      const snapshot = await invoke<TimelineSnapshot>("load_project", { path });
-      setTimeline(snapshot);
-      history.current.clear();
-      syncHistoryFlags();
+      setLibraryMessage("Opening project and checking audio…");
+      const load = (audioFolder: string | null) => invoke<TimelineSnapshot>("load_project", { path, audioFolder });
+      let snapshot: TimelineSnapshot;
+      try {
+        snapshot = await load(null);
+      } catch (error) {
+        const reason = errorMessage(error);
+        const prefix = "RELINK_AUDIO:";
+        if (!reason.startsWith(prefix)) throw error;
+        setLibraryMessage(null);
+        if (!window.confirm(`${reason.slice(prefix.length)}\n\nChoose the matching Audio folder? Your current session will stay open until all files match.`)) return;
+        const folder = await open({ directory: true, multiple: false, title: "Locate this packed project's Audio folder" });
+        if (typeof folder !== "string") return;
+        setLibraryMessage("Verifying the selected audio files…");
+        snapshot = await load(folder);
+      }
+      replaceSession(snapshot);
       setLibrary(await invoke<LibraryTrack[]>("list_library_tracks"));
-      publishTransport(
-        await invoke<TimelineTransportSnapshot>("timeline_transport_snapshot"),
-      );
       setLibraryMessage(`Project loaded from ${path}`);
       void backfillLibraryWaveforms();
     } catch (loadError) {
+      setLibraryMessage(null);
       setError(errorMessage(loadError));
     } finally {
+      historyBusy.current = false;
       setTimelineBusy(false);
     }
-  }, [backfillLibraryWaveforms, syncHistoryFlags]);
+  }, [backfillLibraryWaveforms, replaceSession]);
 
   const drawTimelineVolumeShape = useCallback(async (
     lane: number,
@@ -1118,7 +1243,7 @@ function App() {
     period: number,
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("draw_timeline_volume_shape", {
+      () => invoke<TimelineEdit>("draw_timeline_volume_shape", {
         lane, startBeat, endBeat, nodes, shape, period,
       }),
       refreshTimeline,
@@ -1134,7 +1259,7 @@ function App() {
     period: number,
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("draw_timeline_pan_shape", {
+      () => invoke<TimelineEdit>("draw_timeline_pan_shape", {
         lane, startBeat, endBeat, nodes, shape, period,
       }),
       refreshTimeline,
@@ -1143,7 +1268,7 @@ function App() {
 
   const deleteTimelineDrawGroup = useCallback(async (groupId: number) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("delete_timeline_draw_group", { groupId }),
+      () => invoke<TimelineEdit>("delete_timeline_draw_group", { groupId }),
       refreshTimeline,
     );
   }, [refreshTimeline, runTimelineEdit]);
@@ -1153,14 +1278,14 @@ function App() {
     nodes: [number, number][],
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("draw_timeline_filter_stroke", { lane, nodes }),
+      () => invoke<TimelineEdit>("draw_timeline_filter_stroke", { lane, nodes }),
       refreshTimeline,
     );
   }, [refreshTimeline, runTimelineEdit]);
 
   const addTimelinePanNode = useCallback(async (lane: number, beat: number) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("add_timeline_pan_node", { lane, beat }),
+      () => invoke<TimelineEdit>("add_timeline_pan_node", { lane, beat }),
     );
   }, [runTimelineEdit]);
 
@@ -1170,14 +1295,14 @@ function App() {
     value: number,
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("move_timeline_pan_node", { nodeId, beat, value }),
+      () => invoke<TimelineEdit>("move_timeline_pan_node", { nodeId, beat, value }),
       refreshTimeline,
     );
   }, [refreshTimeline, runTimelineEdit]);
 
   const deleteTimelinePanNode = useCallback(async (nodeId: number) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("delete_timeline_pan_node", { nodeId }),
+      () => invoke<TimelineEdit>("delete_timeline_pan_node", { nodeId }),
     );
   }, [runTimelineEdit]);
 
@@ -1190,7 +1315,7 @@ function App() {
 
     try {
       await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("trim_timeline_clip", {
+        () => invoke<TimelineEdit>("trim_timeline_clip", {
           clipId,
           trimStartBeats,
           trimEndBeats,
@@ -1211,7 +1336,7 @@ function App() {
 
     try {
       await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("move_timeline_clip", { clipId, anchorBeat, lane }),
+        () => invoke<TimelineEdit>("move_timeline_clip", { clipId, anchorBeat, lane }),
         refreshTimeline,
       );
     } finally {
@@ -1227,7 +1352,7 @@ function App() {
 
     try {
       await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("move_timeline_tempo_point", {
+        () => invoke<TimelineEdit>("move_timeline_tempo_point", {
           clipId,
           tempoAnchorBeat,
         }),
@@ -1243,7 +1368,7 @@ function App() {
 
     try {
       await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("remove_timeline_clip", { clipId }),
+        () => invoke<TimelineEdit>("remove_timeline_clip", { clipId }),
       );
     } finally {
       setTimelineBusy(false);
@@ -1254,14 +1379,7 @@ function App() {
     setTimelineBusy(true);
 
     try {
-      const cleared = await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("clear_timeline"),
-      );
-      if (cleared) {
-        publishTransport(
-          await invoke<TimelineTransportSnapshot>("timeline_transport_snapshot"),
-        );
-      }
+      await runTimelineEdit(() => invoke<TimelineEdit>("clear_timeline"));
     } finally {
       setTimelineBusy(false);
     }
@@ -1304,7 +1422,8 @@ function App() {
     const shouldStart =
       autoplay
       && timeline.clips.length > 0
-      && timelineTransportRef.current.status !== "playing";
+      // A queued navigator seek can run before React renders the previous play.
+      && liveTransport.read().status !== "playing";
     if (shouldStart) {
       setTimelinePreparing(true);
     }
@@ -1325,7 +1444,7 @@ function App() {
         setTimelinePreparing(false);
       }
     }
-  }, [autoplay, timeline.clips.length]);
+  }, [autoplay, timeline.clips.length, liveTransport, publishTransport]);
 
   const seekPreview = useCallback(async (positionMs: number) => {
     setError(null);
@@ -1353,19 +1472,19 @@ function App() {
 
   const setTimelineLaneMuted = useCallback(async (lane: number, isMuted: boolean) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("set_timeline_lane_muted", { lane, isMuted }),
+      () => invoke<TimelineEdit>("set_timeline_lane_muted", { lane, isMuted }),
     );
   }, [runTimelineEdit]);
 
   const setTimelineLaneSolo = useCallback(async (lane: number, isSolo: boolean) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("set_timeline_lane_solo", { lane, isSolo }),
+      () => invoke<TimelineEdit>("set_timeline_lane_solo", { lane, isSolo }),
     );
   }, [runTimelineEdit]);
 
   const setTimelineLimiterEnabled = useCallback(async (limiterEnabled: boolean) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("set_timeline_limiter_enabled", { limiterEnabled }),
+      () => invoke<TimelineEdit>("set_timeline_limiter_enabled", { limiterEnabled }),
     );
   }, [runTimelineEdit]);
 
@@ -1413,7 +1532,7 @@ function App() {
     endBeat: number,
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("write_timeline_effect_span", {
+      () => invoke<TimelineEdit>("write_timeline_effect_span", {
         effect,
         lane,
         startBeat,
@@ -1435,7 +1554,7 @@ function App() {
     endBeat: number,
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("clear_timeline_effect_range", {
+      () => invoke<TimelineEdit>("clear_timeline_effect_range", {
         effect,
         lane,
         startBeat,
@@ -1446,14 +1565,14 @@ function App() {
 
   const setTimelineCompressorEnabled = useCallback(async (compressorEnabled: boolean) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("set_timeline_compressor_enabled", { compressorEnabled }),
+      () => invoke<TimelineEdit>("set_timeline_compressor_enabled", { compressorEnabled }),
     );
   }, [runTimelineEdit]);
 
   const setTimelineSidechainRole = useCallback(
     async (clipId: number, role: SidechainRole) => {
       await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("set_timeline_sidechain_role", { clipId, role }),
+        () => invoke<TimelineEdit>("set_timeline_sidechain_role", { clipId, role }),
       );
     },
     [runTimelineEdit],
@@ -1468,23 +1587,25 @@ function App() {
    * pas lieu.
    */
   const clearLibraryAndTimeline = useCallback(async () => {
+    if (historyBusy.current || pendingEdits.current) return;
+    historyBusy.current = true;
     setError(null);
     try {
-      setTimeline(await invoke<TimelineSnapshot>("clear_library_and_timeline"));
+      replaceSession(await invoke<TimelineSnapshot>("clear_library_and_timeline"));
       setLibrary(await invoke<LibraryTrack[]>("list_library_tracks"));
-      history.current.clear();
-      syncHistoryFlags();
     } catch (clearError) {
       setError(errorMessage(clearError));
+    } finally {
+      historyBusy.current = false;
     }
-  }, [syncHistoryFlags]);
+  }, [replaceSession]);
 
   const setTimelineClipStem = useCallback(async (
     clipId: number,
     stem: "full" | "vocals" | "instrumental",
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("set_timeline_clip_stem", { clipId, stem }),
+      () => invoke<TimelineEdit>("set_timeline_clip_stem", { clipId, stem }),
     );
   }, [runTimelineEdit]);
 
@@ -1503,19 +1624,12 @@ function App() {
     clipId: number,
     stem: "vocals" | "instrumental",
   ) => {
+    if (historyBusy.current || pendingEdits.current) return;
     setRenderKind("stems");
     setStemProgress(0);
     try {
-      // Le second appel n'a de sens que si le premier a réussi. Enchaîner sans
-      // regarder faisait échouer la bascule sur « pas encore séparé », dont le
-      // message remplaçait celui de la séparation : on voyait la conséquence,
-      // jamais la cause.
-      const separated = await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("separate_clip_stems", { clipId }),
-      );
-      if (!separated) return;
       await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("set_timeline_clip_stem", { clipId, stem }),
+        () => invoke<TimelineEdit>("separate_clip_stems", { clipId, stem }),
       );
     } finally {
       setStemProgress(null);
@@ -1531,14 +1645,14 @@ function App() {
    */
   const setClipLooping = useCallback(async (clipId: number, looping: boolean) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("set_timeline_clip_looping", { clipId, looping }),
+      () => invoke<TimelineEdit>("set_timeline_clip_looping", { clipId, looping }),
     );
   }, [runTimelineEdit]);
 
   const setClipLoopExtent = useCallback(
     async (clipId: number, leadBeats: number, tailBeats: number) => {
       await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("set_timeline_clip_loop_extent", {
+        () => invoke<TimelineEdit>("set_timeline_clip_loop_extent", {
           clipId,
           leadBeats,
           tailBeats,
@@ -1550,19 +1664,20 @@ function App() {
 
   const setClipMuted = useCallback(async (clipId: number, muted: boolean) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("set_timeline_clip_muted", { clipId, muted }),
+      () => invoke<TimelineEdit>("set_timeline_clip_muted", { clipId, muted }),
     );
   }, [runTimelineEdit]);
 
   const setClipBaked = useCallback(async (clipId: number, baked: boolean) => {
     if (!baked) {
-      await runTimelineEdit(() => invoke<TimelineSnapshot>("unbake_clip", { clipId }));
+      await runTimelineEdit(() => invoke<TimelineEdit>("unbake_clip", { clipId }));
       return;
     }
+    if (historyBusy.current || pendingEdits.current) return;
     setRenderKind("bake");
     setStemProgress(0);
     try {
-      await runTimelineEdit(() => invoke<TimelineSnapshot>("bake_clip", { clipId }));
+      await runTimelineEdit(() => invoke<TimelineEdit>("bake_clip", { clipId }));
     } finally {
       setStemProgress(null);
     }
@@ -1570,7 +1685,7 @@ function App() {
 
   const addTimelineVolumeNode = useCallback(async (lane: number, beat: number) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("add_timeline_volume_node", { lane, beat }),
+      () => invoke<TimelineEdit>("add_timeline_volume_node", { lane, beat }),
     );
   }, [runTimelineEdit]);
 
@@ -1580,14 +1695,14 @@ function App() {
     gainDb: number | null,
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("move_timeline_volume_node", { nodeId, beat, gainDb }),
+      () => invoke<TimelineEdit>("move_timeline_volume_node", { nodeId, beat, gainDb }),
       refreshTimeline,
     );
   }, [refreshTimeline, runTimelineEdit]);
 
   const deleteTimelineVolumeNode = useCallback(async (nodeId: number) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("delete_timeline_volume_node", { nodeId }),
+      () => invoke<TimelineEdit>("delete_timeline_volume_node", { nodeId }),
     );
   }, [runTimelineEdit]);
 
@@ -1600,7 +1715,7 @@ function App() {
     replacedRange?: { startBeat: number; endBeat: number },
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("draw_timeline_filter_bubble", {
+      () => invoke<TimelineEdit>("draw_timeline_filter_bubble", {
         lane,
         startBeat,
         widthBeats,
@@ -1620,7 +1735,7 @@ function App() {
     endBeat: number,
   ) => {
     await runTimelineEdit(
-      () => invoke<TimelineSnapshot>("clear_timeline_filter_range", {
+      () => invoke<TimelineEdit>("clear_timeline_filter_range", {
         lane,
         startBeat,
         endBeat,
@@ -1658,15 +1773,12 @@ function App() {
        dans le DOM. Seul un changement de régime — la lecture qui s'arrête
        d'elle-même au bout du mix — vaut un rendu. */
     const interval = window.setInterval(() => {
+      const requestedAt = liveTransport.read();
       void invoke<TimelineTransportSnapshot>("timeline_transport_snapshot")
-        .then((snapshot) => {
-          if (snapshot.status === liveTransport.read().status) {
-            liveTransport.publish(snapshot);
-            return;
-          }
-          publishTransport(snapshot);
-        })
-        .catch((transportError) => setError(errorMessage(transportError)));
+        .then((snapshot) => acceptTransportPoll(liveTransport, requestedAt, snapshot, publishTransport))
+        .catch((transportError) => {
+          if (liveTransport.read() === requestedAt) setError(errorMessage(transportError));
+        });
     }, 50);
 
     return () => window.clearInterval(interval);
@@ -1688,7 +1800,7 @@ function App() {
     setTimelineBusy(true);
     try {
       await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("duplicate_timeline_clip", { clipId }),
+        () => invoke<TimelineEdit>("duplicate_timeline_clip", { clipId }),
       );
     } finally {
       setTimelineBusy(false);
@@ -1710,7 +1822,7 @@ function App() {
     setTimelineBusy(true);
     try {
       const split = await runTimelineEdit(
-        () => invoke<TimelineSnapshot>("split_timeline_clip", {
+        () => invoke<TimelineEdit>("split_timeline_clip", {
           clipId: targetClip.id,
           splitBeat: playheadBeat,
         }),
@@ -1739,6 +1851,7 @@ function App() {
         target?.isContentEditable,
       );
       if (laneShortcut) {
+        if (editingClipEq) return;
         event.preventDefault();
         if (event.repeat) return;
         const lane = selectedLaneRef.current;
@@ -1782,7 +1895,7 @@ function App() {
         clipEq: editingClipEq !== null,
       })) {
         case "beatgrid-preview":
-          if (editingTrack) {
+          if (editingTrack && !editingTrack.isMissing && !gridBusy && !analysisBusy) {
             void previewLibraryTrack(editingTrack);
           }
           break;
@@ -1808,6 +1921,8 @@ function App() {
   }, [
     editingClipEq,
     editingTrack,
+    gridBusy,
+    analysisBusy,
     previewLibraryTrack,
     addTimelinePanNode,
     addTimelineVolumeNode,
@@ -1848,40 +1963,27 @@ function App() {
     return new Map(ranked.map(([trackId], rank) => [trackId, rank]));
   }, [timeline.clips]);
 
-  useEffect(() => {
-    if (!editingTrack || editingTrack.isMissing) {
-      return undefined;
-    }
-
-    let isCurrent = true;
-    const loadPausedPreview = async () => {
-      setGridBusy(true);
-      setError(null);
-      try {
-        const snapshot = await invoke<PreviewSnapshot>("load_preview", {
-          path: editingTrack.filePath,
-        });
-        if (!isCurrent) return;
-        setPreview(snapshot);
-        publishTransport(
-          await invoke<TimelineTransportSnapshot>("timeline_transport_snapshot"),
-        );
-      } catch (previewError) {
-        if (isCurrent) setError(errorMessage(previewError));
-      } finally {
-        if (isCurrent) setGridBusy(false);
-      }
-    };
-
-    void loadPausedPreview();
-    return () => {
-      isCurrent = false;
-    };
-  }, [editingTrack?.id]);
+  const editorTrackId = editingTrack?.id;
+  const editorPath = editingTrack?.isMissing ? undefined : editingTrack?.filePath;
+  useLayoutEffect(() => {
+    if (editorTrackId === undefined || !editorPath) return;
+    setError(null);
+    void loadGridPreview(
+      gridPreview,
+      { id: editorTrackId, filePath: editorPath },
+      (path) => invoke<PreviewSnapshot>("load_preview", { path }),
+      () => invoke<TimelineTransportSnapshot>("timeline_transport_snapshot"),
+      setPreview,
+      publishTransport,
+      (error) => setError(errorMessage(error)),
+    );
+    // Also release the lock if no other track is opened after closing.
+    return () => gridPreview.cancel();
+  }, [editorTrackId, editorPath, gridPreview, publishTransport]);
 
   return (
     <main className="app-shell">
-      <div className="workspace">
+      <div className="workspace" inert={editingClipEq !== null}>
         <div className="main-workspace">
           <TimelinePanel
             darkMode={theme === "dark"}
@@ -1900,7 +2002,7 @@ function App() {
             onClearEffectRange={clearTimelineEffectRange}
             onShiftClipDownbeat={(trackId, beats) => void shiftTrackDownbeat(trackId, beats)}
             onDuplicateClip={duplicateTimelineClip}
-            busy={timelineBusy || timelinePreparing || gridBusy}
+            busy={timelineBusy || timelinePreparing || gridBusy || editingClipEq !== null}
             preparing={timelinePreparing}
             libraryTracks={library}
             libraryPointerDrag={libraryPointerDrag}
@@ -1910,12 +2012,15 @@ function App() {
             onAddClip={addTimelineClip}
             onMoveClip={moveTimelineClip}
             onTrimClip={trimTimelineClip}
-            onOpenClipEq={(clip) => setEditingClipEq(clip)}
+            onOpenClipEq={(clip) => {
+              if (!historyBusy.current && !pendingEdits.current && !timelineBusy) setEditingClipEq(clip);
+            }}
             onMoveTempoPoint={moveTimelineTempoPoint}
             onRemoveClip={removeTimelineClip}
             onClearTimeline={clearTimeline}
             onClearEverything={clearLibraryAndTimeline}
             onSaveProject={saveProject}
+            onPackProject={() => saveProject(true)}
             onLoadProject={loadProject}
             onBounceMix={() => setBounceOptionsOpen(true)}
             onTogglePlayback={toggleTimelineTransport}
@@ -2010,6 +2115,7 @@ function App() {
       {editingTrack && (
         <div className="beatgrid-overlay" role="presentation">
           <BeatgridEditor
+            key={`${editingTrack.id}:${editingTrack.filePath}`}
             track={editingTrack}
             previewFilePath={preview.filePath}
             previewPositionMs={preview.positionMs}
@@ -2032,8 +2138,9 @@ function App() {
 
       {editingClipEq && (
         <ClipEqModal
+          key={editingClipEq.id}
           clip={editingClipEq}
-          onClose={() => void finishClipEq()}
+          onClose={finishClipEq}
           onSave={saveClipEq}
         />
       )}
@@ -2057,7 +2164,7 @@ function App() {
             <p className="bounce-percent">{Math.round(stemProgress * 100)}%</p>
             <p className="bounce-note">
               {renderKind === "bake"
-                ? "Its EQ and this lane's automation are going into the sound. The lane goes flat under it, and BAKE undoes this."
+                ? "Printing EQ, filter, volume and pan. The fader returns to −4 dB with no change in level. UNBAKE restores the original settings."
                 : "Only what this clip plays is separated, with a margin around it — not the whole track."}
             </p>
           </div>

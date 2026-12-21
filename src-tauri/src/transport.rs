@@ -19,13 +19,19 @@ pub struct TimelineTransportSnapshot {
     meter_left: f32,
     meter_right: f32,
     meter_overload: bool,
+    meter_reduction: bool,
 }
 
 impl TimelineTransportSnapshot {
-    pub fn with_meter(mut self, left: f32, right: f32, overload: bool) -> Self {
+    pub fn with_meter(mut self, left: f32, right: f32, overload: bool, reduction: bool) -> Self {
+        // The last audio buffer can outlive playback at the end of a mix.
+        if self.status == TimelineTransportStatus::Paused {
+            return self;
+        }
         self.meter_left = left.clamp(0.0, 1.0);
         self.meter_right = right.clamp(0.0, 1.0);
         self.meter_overload = overload;
+        self.meter_reduction = reduction;
         self
     }
 }
@@ -46,6 +52,13 @@ impl Default for TimelineTransport {
 }
 
 impl TimelineTransport {
+    /// Stop on the beat captured before rebuilding, bounded by the new mix.
+    pub fn stop_at(&mut self, position_beat: f64, end_beat: f64) -> TimelineTransportSnapshot {
+        self.base_position_beat = position_beat.clamp(0.0, end_beat.max(0.0));
+        self.started_at = None;
+        self.as_snapshot()
+    }
+
     pub fn position_beat(&mut self, tempo_map: &TempoMap, end_beat: f64) -> Result<f64, String> {
         Ok(self.snapshot(tempo_map, end_beat)?.position_beat)
     }
@@ -121,6 +134,7 @@ impl TimelineTransport {
             meter_left: 0.0,
             meter_right: 0.0,
             meter_overload: false,
+            meter_reduction: false,
         })
     }
 
@@ -149,6 +163,7 @@ impl TimelineTransport {
             meter_left: 0.0,
             meter_right: 0.0,
             meter_overload: false,
+            meter_reduction: false,
         }
     }
 }
@@ -162,6 +177,24 @@ mod tests {
     fn ramp() -> TempoMap {
         TempoMap::new(120.0, vec![TempoPoint::clip_target(16.0, 128.0, 1)])
             .expect("valid tempo map")
+    }
+
+    #[test]
+    fn meter_indicators_are_independent_and_clear_when_playback_stops() {
+        let mut transport = TimelineTransport::default();
+        let playing = transport
+            .synchronize_audio(1.0, true, 8.0)
+            .unwrap()
+            .with_meter(0.98, 0.25, false, true);
+        let json = serde_json::to_value(playing).unwrap();
+        assert_eq!(json["meterReduction"], true);
+        assert_eq!(json["meterOverload"], false);
+
+        let stopped = transport
+            .stop_at(8.0, 8.0)
+            .with_meter(0.98, 0.25, true, true);
+        assert_eq!((stopped.meter_left, stopped.meter_right), (0.0, 0.0));
+        assert!(!stopped.meter_overload && !stopped.meter_reduction);
     }
 
     #[test]

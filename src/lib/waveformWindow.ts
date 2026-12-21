@@ -35,10 +35,9 @@ export const WAVEFORM_WINDOW_QUANTUM_PX = 256;
  * La tranche visible d'un clip, arrondie à un pas et débordée d'une marge.
  *
  * `visibleFromPx` est en coordonnées **locales au clip** : négatif quand le
- * clip commence avant le bord gauche de la fenêtre.
+ * clip commence à droite du bord gauche de la fenêtre.
  *
- * Renvoie `null` quand le clip est entièrement hors champ — il n'a alors aucune
- * géométrie à produire, ce qui est le second gain après la réduction.
+ * Renvoie `null` quand le clip est entièrement hors champ, marge comprise.
  */
 export function waveformWindow(
   clipWidthPx: number,
@@ -61,13 +60,13 @@ export function waveformWindow(
   const wantedTo = visibleFromPx + visibleWidthPx + quantum;
   if (wantedTo <= 0 || wantedFrom >= clipWidthPx) return null;
 
-  // Un bloc de largeur fixe qui glisse, plutôt que deux bords qui s'alignent
-  // chacun pour soi : ceux-ci franchissaient la grille à des moments
-  // différents, et la tranche changeait donc **deux** fois par pas au lieu
-  // d'une. La largeur ne varie plus qu'au bout du clip, là où elle se coupe.
-  const spanQuanta = Math.ceil((wantedTo - wantedFrom) / quantum);
-  const offsetPx = Math.max(0, Math.floor(wantedFrom / quantum) * quantum);
-  const widthPx = Math.min(clipWidthPx - offsetPx, spanQuanta * quantum);
+  // Les deux bords dérivent du même pas : un seul changement par bloc.
+  // Le bord droit doit aussi couvrir le dernier départ possible dans ce
+  // bloc, presque un pas après le premier, sans rogner la marge de droite.
+  const cellPx = Math.floor(visibleFromPx / quantum) * quantum;
+  const offsetPx = Math.max(0, cellPx - quantum);
+  const endPx = Math.min(clipWidthPx, cellPx + Math.ceil(visibleWidthPx) + 2 * quantum);
+  const widthPx = endPx - offsetPx;
   if (!(widthPx > 0)) return null;
 
   return { offsetPx, widthPx };

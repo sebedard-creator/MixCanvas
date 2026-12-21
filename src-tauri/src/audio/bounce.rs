@@ -9,10 +9,10 @@
 //! Il ne tourne pas en temps réel : la source est tirée aussi vite que la
 //! machine le permet, sans périphérique audio ni contrainte de latence.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::Duration;
 
 use rodio::Source;
 
@@ -20,8 +20,10 @@ use mp3lame_encoder::{
     Bitrate, Builder, DualPcm, FlushNoGap, Mode, Quality, max_required_buffer_size,
 };
 
+use super::bounce_output::{Destination, TemporaryFile};
 use super::mastering::{MasteringLimiter, MasteringSettings};
 use super::timeline::{OUTPUT_CHANNELS, prepare_timeline};
+use crate::media::BounceMedia;
 use crate::timeline::TimelineRenderPlan;
 
 /// 44,1 kHz, la fréquence des MP3 sources. Rendre à cette valeur évite une
@@ -61,40 +63,11 @@ pub struct BounceSummary {
     pub max_limiter_reduction_db: Option<f32>,
 }
 
-/// Le PCM intermédiaire est toujours dans les données locales de MixCanvas.
-/// Le gardien efface le fichier après succès comme après erreur.
-struct BouncePcm {
-    path: PathBuf,
-}
-
-impl BouncePcm {
-    fn create(root: &Path) -> Result<(Self, File), String> {
-        let folder = root.join("Scratch").join("bounce-temp");
-        fs::create_dir_all(&folder)
-            .map_err(|error| format!("Could not prepare the bounce cache: {error}"))?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| format!("Could not name the bounce cache: {error}"))?
-            .as_nanos();
-        for attempt in 0..16 {
-            let path = folder.join(format!(
-                "bounce-{}-{stamp}-{attempt}.f32",
-                std::process::id()
-            ));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((Self { path }, file)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(format!("Could not create the bounce cache: {error}")),
-            }
-        }
-        Err("Could not find a free name for the bounce cache.".to_owned())
-    }
-}
-
-impl Drop for BouncePcm {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+fn create_pcm_cache(root: &Path) -> Result<(TemporaryFile, File), String> {
+    let folder = root.join(crate::media::SCRATCH_PROJECT).join("bounce-temp");
+    fs::create_dir_all(&folder)
+        .map_err(|error| format!("Could not prepare the bounce cache: {error}"))?;
+    TemporaryFile::create(&folder, "f32")
 }
 
 /// Un seul gain sur tout le programme et sur les deux canaux.
@@ -354,6 +327,7 @@ fn first_audible_seconds(plan: &TimelineRenderPlan) -> f64 {
 /// trancherait les transitoires avant que l'autre ne les voie. Le plan est
 /// donc recopié sans lui — ce qui ne le retire pas du programme : il continue
 /// de protéger l'écoute, qui est son métier.
+#[cfg(test)]
 pub fn bounce_timeline(
     plan: &TimelineRenderPlan,
     path: &Path,
@@ -361,15 +335,7 @@ pub fn bounce_timeline(
     mastering: Option<MasteringSettings>,
     on_progress: &mut dyn FnMut(f64),
 ) -> Result<BounceSummary, String> {
-    bounce_timeline_with_normalization(
-        plan,
-        path,
-        format,
-        mastering,
-        false,
-        Path::new("."),
-        on_progress,
-    )
+    bounce_timeline_with_normalization(plan, path, format, mastering, false, None, on_progress)
 }
 
 pub fn bounce_timeline_with_normalization(
@@ -378,16 +344,17 @@ pub fn bounce_timeline_with_normalization(
     format: BounceFormat,
     mastering: Option<MasteringSettings>,
     normalize: bool,
-    cache_root: &Path,
+    media: Option<&BounceMedia>,
     on_progress: &mut dyn FnMut(f64),
 ) -> Result<BounceSummary, String> {
     if plan.clips.is_empty() {
-        return Err("Add at least one clip before bouncing the mix.".to_owned());
+        return Err("Unmute at least one clip before bouncing the mix.".to_owned());
     }
     if normalize && mastering.is_none() {
         return Err("Enable the mastering limiter to normalize before it.".to_owned());
     }
 
+    let destination = Destination::check(path, plan, media)?;
     let unlimited;
     let plan = if mastering.is_some() {
         unlimited = TimelineRenderPlan {
@@ -416,7 +383,10 @@ pub fn bounce_timeline_with_normalization(
     let mut measured_samples = 0_usize;
     let mut peak = 0.0_f32;
     if normalize {
-        let (cache, file) = BouncePcm::create(cache_root)?;
+        let root = &media
+            .ok_or("A media folder is required for normalization.")?
+            .root;
+        let (cache, file) = create_pcm_cache(root)?;
         let mut writer = BufWriter::with_capacity(65_536, file);
         let expected = source.len().max(1);
         let mut last_percent = usize::MAX;
@@ -435,6 +405,7 @@ pub fn bounce_timeline_with_normalization(
                 on_progress(0.5 * measured_samples as f64 / expected as f64);
             }
         }
+        source.check_read_errors()?;
         writer
             .flush()
             .map_err(|error| format!("Could not finish the bounce cache: {error}"))?;
@@ -443,109 +414,117 @@ pub fn bounce_timeline_with_normalization(
     }
     let applied_gain = normalize.then(|| normalization_gain(peak));
 
-    let file =
-        File::create(path).map_err(|error| format!("This file could not be created: {error}"))?;
-    let mut writer = BufWriter::new(file);
-    // Seul le WAV a un en-tête à réserver puis à corriger une fois la taille
-    // connue; un flux MP3 est une suite de trames et n'en a pas.
-    if format == BounceFormat::Wav {
-        write_placeholder_header(&mut writer)?;
-    }
+    let (frames, max_limiter_reduction_db) = destination.write(|file| {
+        let mut writer = BufWriter::new(file);
+        // Seul le WAV a un en-tête à réserver puis à corriger une fois la taille
+        // connue; un flux MP3 est une suite de trames et n'en a pas.
+        if format == BounceFormat::Wav {
+            write_placeholder_header(&mut writer)?;
+        }
 
-    // La source sait exactement combien d'échantillons il lui reste après le
-    // repositionnement : la progression est mesurée, pas estimée.
-    let expected_samples = if normalize {
-        measured_samples.max(1)
-    } else {
-        source.len().max(1)
-    };
-    let mut last_percent = usize::MAX;
-    on_progress(if normalize { 0.5 } else { 0.0 });
-
-    // Écrit au fil de l'eau plutôt qu'accumulé : un mix d'une heure fait
-    // 635 Mo en 16 bits stéréo, qu'il n'y a aucune raison de tenir en mémoire.
-    let channels = OUTPUT_CHANNELS as usize;
-    let mut limiter =
-        mastering.map(|settings| MasteringLimiter::new(settings, BOUNCE_SAMPLE_RATE, channels));
-    let mut sink: Box<dyn BounceSink> = match format {
-        BounceFormat::Wav => Box::new(WavSink {
-            writer,
-            dither: TriangularDither::new(),
-            block: Vec::with_capacity(8_192),
-        }),
-        BounceFormat::Mp3 => Box::new(Mp3Sink {
-            writer,
-            encoder: build_mp3_encoder()?,
-            left: Vec::with_capacity(MP3_BLOCK_FRAMES),
-            right: Vec::with_capacity(MP3_BLOCK_FRAMES),
-            encoded: Vec::new(),
-        }),
-    };
-
-    let mut frames = 0_usize;
-    let mut frame = vec![0.0_f32; channels];
-    let mut filled = 0_usize;
-    let expected_frames = (expected_samples / channels).max(1);
-
-    let mut push =
-        |sink: &mut Box<dyn BounceSink>, frames: &mut usize, frame: &[f32]| -> Result<(), String> {
-            sink.write_frame(frame)?;
-            *frames += 1;
-            let percent = *frames * 100 / expected_frames;
-            if percent != last_percent {
-                last_percent = percent;
-                let fraction = *frames as f64 / expected_frames as f64;
-                on_progress(if normalize {
-                    0.5 + 0.5 * fraction
-                } else {
-                    fraction
-                });
-            }
-            Ok(())
-        };
-
-    let mut samples: Box<dyn Iterator<Item = Result<f32, String>> + '_> =
-        if let Some(cache) = &prepared {
-            let file = File::open(&cache.path)
-                .map_err(|error| format!("Could not open the bounce cache: {error}"))?;
-            Box::new(PcmSamples {
-                reader: BufReader::with_capacity(65_536, file),
-                remaining: measured_samples,
-            })
+        // La source sait exactement combien d'échantillons il lui reste après le
+        // repositionnement : la progression est mesurée, pas estimée.
+        let expected_samples = if normalize {
+            measured_samples.max(1)
         } else {
-            Box::new(source.by_ref().map(Ok))
+            source.len().max(1)
         };
-    for sample in samples.by_ref() {
-        let sample = sample? * applied_gain.unwrap_or(1.0);
-        frame[filled] = sample;
-        filled += 1;
-        if filled < channels {
-            continue;
-        }
-        filled = 0;
-        match limiter.as_mut() {
-            // Par images entières : le limiteur décide d'un gain pour la crête
-            // des deux canaux, faute de quoi une crête sur la gauche seule
-            // ferait pivoter l'image stéréo.
-            Some(limiter) => {
-                if limiter.process(&mut frame) {
-                    push(&mut sink, &mut frames, &frame)?;
-                }
-            }
-            None => push(&mut sink, &mut frames, &frame)?,
-        }
-    }
-    drop(samples);
-    // Ce que la ligne à retard tient encore. Sans cette vidange, le mix
-    // perdrait ses trois dernières millisecondes.
-    if let Some(limiter) = limiter.as_mut() {
-        for tail in limiter.flush().chunks_exact(channels) {
-            push(&mut sink, &mut frames, tail)?;
-        }
-    }
+        let mut last_percent = usize::MAX;
+        on_progress(if normalize { 0.5 } else { 0.0 });
 
-    let max_limiter_reduction_db = limiter.as_ref().map(MasteringLimiter::max_reduction_db);
-    sink.finish(frames)?;
+        // Écrit au fil de l'eau plutôt qu'accumulé : un mix d'une heure fait
+        // 635 Mo en 16 bits stéréo, qu'il n'y a aucune raison de tenir en mémoire.
+        let channels = OUTPUT_CHANNELS as usize;
+        let mut limiter =
+            mastering.map(|settings| MasteringLimiter::new(settings, BOUNCE_SAMPLE_RATE, channels));
+        let mut sink: Box<dyn BounceSink + '_> = match format {
+            BounceFormat::Wav => Box::new(WavSink {
+                writer,
+                dither: TriangularDither::new(),
+                block: Vec::with_capacity(8_192),
+            }),
+            BounceFormat::Mp3 => Box::new(Mp3Sink {
+                writer,
+                encoder: build_mp3_encoder()?,
+                left: Vec::with_capacity(MP3_BLOCK_FRAMES),
+                right: Vec::with_capacity(MP3_BLOCK_FRAMES),
+                encoded: Vec::new(),
+            }),
+        };
+
+        let mut frames = 0_usize;
+        let mut frame = vec![0.0_f32; channels];
+        let mut filled = 0_usize;
+        let expected_frames = (expected_samples / channels).max(1);
+
+        let mut push =
+            |sink: &mut dyn BounceSink, frames: &mut usize, frame: &[f32]| -> Result<(), String> {
+                sink.write_frame(frame)?;
+                *frames += 1;
+                let percent = *frames * 100 / expected_frames;
+                if percent != last_percent && percent < 100 {
+                    last_percent = percent;
+                    let fraction = *frames as f64 / expected_frames as f64;
+                    on_progress(if normalize {
+                        0.5 + 0.5 * fraction
+                    } else {
+                        fraction
+                    });
+                }
+                Ok(())
+            };
+
+        let mut samples: Box<dyn Iterator<Item = Result<f32, String>> + '_> =
+            if let Some(cache) = &prepared {
+                let file = File::open(&cache.path)
+                    .map_err(|error| format!("Could not open the bounce cache: {error}"))?;
+                Box::new(PcmSamples {
+                    reader: BufReader::with_capacity(65_536, file),
+                    remaining: measured_samples,
+                })
+            } else {
+                Box::new(source.by_ref().map(Ok))
+            };
+        for sample in samples.by_ref() {
+            let sample = sample? * applied_gain.unwrap_or(1.0);
+            if !sample.is_finite() {
+                return Err("The mix contains a non-finite audio sample.".to_owned());
+            }
+            frame[filled] = sample;
+            filled += 1;
+            if filled < channels {
+                continue;
+            }
+            filled = 0;
+            match limiter.as_mut() {
+                // Par images entières : le limiteur décide d'un gain pour la crête
+                // des deux canaux, faute de quoi une crête sur la gauche seule
+                // ferait pivoter l'image stéréo.
+                Some(limiter) => {
+                    if limiter.process(&mut frame) {
+                        push(sink.as_mut(), &mut frames, &frame)?;
+                    }
+                }
+                None => push(sink.as_mut(), &mut frames, &frame)?,
+            }
+        }
+        drop(samples);
+        source.check_read_errors()?;
+        // Ce que la ligne à retard tient encore. Sans cette vidange, le mix
+        // perdrait ses trois dernières millisecondes.
+        if let Some(limiter) = limiter.as_mut() {
+            for tail in limiter.flush().chunks_exact(channels) {
+                push(sink.as_mut(), &mut frames, tail)?;
+            }
+        }
+
+        let max_limiter_reduction_db = limiter.as_ref().map(MasteringLimiter::max_reduction_db);
+        if frames != expected_frames || filled != 0 {
+            return Err("The mix ended before all frames were written.".to_owned());
+        }
+        sink.finish(frames)?;
+        Ok((frames, max_limiter_reduction_db))
+    })?;
     on_progress(1.0);
 
     Ok(BounceSummary {
@@ -566,15 +545,63 @@ pub fn bounce_timeline_with_normalization(
     })
 }
 
+/// Le BAKE est un intermédiaire de travail, pas un master 16 bits.
+/// Créer le fichier exclusivement : aucun fichier préexistant ne peut
+/// être remplacé, même en cas de collision de nom.
+pub(crate) fn render_bake(
+    plan: &TimelineRenderPlan,
+    path: std::path::PathBuf,
+    on_progress: &mut dyn FnMut(f64),
+) -> Result<crate::media::PendingWav, String> {
+    if plan.clips.len() != 1 || plan.limiter_enabled || plan.compressor_enabled {
+        return Err("BAKE requires a single clip without master processing.".into());
+    }
+    let mut source = prepare_timeline(plan, true, BOUNCE_SAMPLE_RATE)?;
+    source.start_bake();
+    let samples = source.len();
+    let bytes = samples
+        .checked_mul(size_of::<f32>())
+        .filter(|&n| n > 0 && n <= u32::MAX as usize - 36)
+        .ok_or("The clip is empty or too long for a 32-bit WAV.")?;
+    let output = crate::media::PendingWav::create(path, 44 + bytes as u64)?;
+    let mut out = BufWriter::with_capacity(65_536, output.file());
+    write_wav_header(&mut out, 3, 32)?;
+    let mut last = 0;
+    on_progress(0.0);
+    for (i, value) in source.by_ref().enumerate() {
+        if !value.is_finite() {
+            return Err("The baked clip contains a non-finite sample.".into());
+        }
+        out.write_all(&value.to_le_bytes())
+            .map_err(|e| format!("Writing the baked clip failed: {e}"))?;
+        let percent = (i + 1) * 100 / samples;
+        if percent != last {
+            last = percent;
+            on_progress(percent as f64 / 100.0);
+        }
+    }
+    source.check_read_errors()?;
+    finish_header(&mut out, bytes)?;
+    out.flush()
+        .and_then(|_| output.file().sync_all())
+        .map_err(|e| format!("Finishing the baked clip failed: {e}"))?;
+    drop(out);
+    output.verify()?;
+    Ok(output)
+}
+
 /// En-tête RIFF avec des tailles provisoires.
 ///
 /// Elles ne sont connues qu'une fois le rendu terminé, et les deviner
 /// obligerait à garder tout l'audio en mémoire pour le compter.
 fn write_placeholder_header<W: Write>(writer: &mut W) -> Result<(), String> {
+    write_wav_header(writer, 1, BOUNCE_BITS_PER_SAMPLE)
+}
+
+fn write_wav_header<W: Write>(writer: &mut W, format: u16, bits: u16) -> Result<(), String> {
     let channels = OUTPUT_CHANNELS;
-    let byte_rate =
-        BOUNCE_SAMPLE_RATE * u32::from(channels) * u32::from(BOUNCE_BITS_PER_SAMPLE) / 8;
-    let block_align = channels * BOUNCE_BITS_PER_SAMPLE / 8;
+    let block_align = channels * bits / 8;
+    let byte_rate = BOUNCE_SAMPLE_RATE * u32::from(block_align);
 
     let mut header = Vec::with_capacity(44);
     header.extend_from_slice(b"RIFF");
@@ -582,12 +609,12 @@ fn write_placeholder_header<W: Write>(writer: &mut W) -> Result<(), String> {
     header.extend_from_slice(b"WAVE");
     header.extend_from_slice(b"fmt ");
     header.extend_from_slice(&16_u32.to_le_bytes());
-    header.extend_from_slice(&1_u16.to_le_bytes()); // PCM entier
+    header.extend_from_slice(&format.to_le_bytes());
     header.extend_from_slice(&channels.to_le_bytes());
     header.extend_from_slice(&BOUNCE_SAMPLE_RATE.to_le_bytes());
     header.extend_from_slice(&byte_rate.to_le_bytes());
     header.extend_from_slice(&block_align.to_le_bytes());
-    header.extend_from_slice(&BOUNCE_BITS_PER_SAMPLE.to_le_bytes());
+    header.extend_from_slice(&bits.to_le_bytes());
     header.extend_from_slice(b"data");
     header.extend_from_slice(&0_u32.to_le_bytes()); // taille des données, à corriger
 
@@ -621,6 +648,8 @@ fn finish_header<W: Write + Seek>(writer: &mut W, data_bytes: usize) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn normalization_uses_one_bounded_gain_for_a_whole_mix() {
@@ -630,21 +659,20 @@ mod tests {
         assert!(normalization_gain(0.001) <= 10.0_f32.powf(12.0 / 20.0) + 1.0e-6);
     }
 
-    #[test]
-    fn normalized_bounce_reaches_the_limiter_and_cleans_up_its_pcm() {
+    fn bounce_fixture(name: &str) -> (PathBuf, TimelineRenderPlan) {
         use crate::audio::stems::write_stereo_wav;
         use crate::tempo::TempoMap;
         use crate::timeline::{TimelineRenderClip, TimelineRenderPlan};
 
         let root = std::env::temp_dir().join(format!(
-            "mixcanvas-normalize-{}-{}",
+            "mixcanvas-{name}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&root).unwrap();
         let source = root.join("tone.wav");
         let samples: Vec<f32> = (0..BOUNCE_SAMPLE_RATE)
             .map(|index| {
@@ -672,6 +700,7 @@ mod tests {
                 duration_beats: 2.0,
                 trim_start_beats: 0.0,
                 trim_end_beats: 0.0,
+                printed_stereo: false,
                 is_sidechain_key: false,
                 ducks_under_key: false,
                 eq_settings: None,
@@ -684,6 +713,190 @@ mod tests {
             bitcrush_nodes: Vec::new(),
             delay_nodes: Vec::new(),
         };
+        (root, plan)
+    }
+
+    #[test]
+    fn bounce_rejects_its_source_without_changing_a_byte() {
+        let (root, plan) = bounce_fixture("protect-source");
+        let source = root.join("tone.wav");
+        let original = fs::read(&source).unwrap();
+        let result = bounce_timeline(&plan, &source, BounceFormat::Wav, None, &mut |_| {});
+        let unchanged = fs::read(&source).unwrap() == original;
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            result.is_err() && unchanged,
+            "{result:?}, unchanged={unchanged}"
+        );
+    }
+
+    #[test]
+    fn bounce_preserves_previous_export_if_a_source_disappears_after_preflight() {
+        let (root, plan) = bounce_fixture("lost-source");
+        let output = root.join("mix.wav");
+        fs::write(&output, b"previous mix").unwrap();
+        let result = bounce_timeline(&plan, &output, BounceFormat::Wav, None, &mut |progress| {
+            if progress == 0.0 {
+                fs::rename(root.join("tone.wav"), root.join("moved.wav")).unwrap();
+            }
+        });
+        let unchanged = fs::read(&output).unwrap() == b"previous mix";
+        let remaining = fs::read_dir(&root).unwrap().count();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            result.is_err() && unchanged,
+            "{result:?}, unchanged={unchanged}"
+        );
+        assert_eq!(remaining, 2);
+    }
+
+    #[test]
+    fn bounce_rejects_a_hard_link_even_before_normalization() {
+        let (root, plan) = bounce_fixture("linked-source");
+        let media = BounceMedia {
+            root: root.clone(),
+            protected: Vec::new(),
+        };
+        let source = root.join("tone.wav");
+        let original = fs::read(&source).unwrap();
+        let output = root.join("linked.mp3");
+        fs::hard_link(&source, &output).unwrap();
+        let mut started = false;
+        let result = bounce_timeline_with_normalization(
+            &plan,
+            &output,
+            BounceFormat::Mp3,
+            Some(MasteringSettings::default()),
+            true,
+            Some(&media),
+            &mut |_| started = true,
+        );
+        assert!(result.unwrap_err().contains("used by MixCanvas"));
+        assert!(!started);
+        assert!(same_file::is_same_file(&source, &output).unwrap());
+        assert!(fs::read(&source).unwrap() == original);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounce_checks_unused_library_files_and_reserved_folders_but_allows_internal_bake() {
+        let (root, plan) = bounce_fixture("managed-media");
+        let other = root.join("not-in-mix.wav");
+        fs::write(&other, b"not in this mix").unwrap();
+        let mut store = crate::library::LibraryStore::open(Path::new(":memory:")).unwrap();
+        store
+            .import_paths(vec![plan.clips[0].file_path.clone()])
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE library_tracks SET file_path = ?1",
+                [other.to_str().unwrap()],
+            )
+            .unwrap();
+        let media = BounceMedia::collect(&store.connection, root.clone()).unwrap();
+        assert!(Destination::check(&other, &plan, Some(&media)).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"not in this mix");
+        for folder in ["Scratch", "closed/stems", "closed/bakes"] {
+            let folder = root.join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("new.wav");
+            assert!(Destination::check(&path, &plan, Some(&media)).is_err());
+            assert!(Destination::check(&path, &plan, None).is_ok());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounce_does_not_publish_a_partial_write() {
+        let (root, plan) = bounce_fixture("write-error");
+        let output = root.join("existing.wav");
+        fs::write(&output, b"previous export").unwrap();
+        let destination = Destination::check(&output, &plan, None).unwrap();
+        let result: Result<(), String> = destination.write(|mut file| {
+            write_placeholder_header(&mut file)?;
+            file.write_all(b"partial audio").unwrap();
+            Err("Injected write failure".to_owned())
+        });
+        assert_eq!(result.unwrap_err(), "Injected write failure");
+        assert_eq!(fs::read(&output).unwrap(), b"previous export");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounce_does_not_replace_a_file_created_during_rendering() {
+        let (root, plan) = bounce_fixture("destination-changed");
+        let output = root.join("mix.mp3");
+        let mut complete = false;
+        let result = bounce_timeline(&plan, &output, BounceFormat::Mp3, None, &mut |progress| {
+            if progress == 0.0 {
+                fs::write(&output, b"other file").unwrap();
+            }
+            complete |= progress == 1.0;
+        });
+        assert!(result.unwrap_err().contains("destination changed"));
+        assert!(!complete);
+        assert_eq!(fs::read(&output).unwrap(), b"other file");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounce_replaces_an_independent_export_only_after_success() {
+        let (root, plan) = bounce_fixture("replace-export");
+        let media = BounceMedia {
+            root: root.clone(),
+            protected: Vec::new(),
+        };
+        for (format, name) in [
+            (BounceFormat::Wav, "mix.wav"),
+            (BounceFormat::Mp3, "mix.mp3"),
+        ] {
+            let output = root.join(name);
+            for normalize in [false, true] {
+                fs::write(&output, b"previous export").unwrap();
+                let mut completions = 0;
+                let summary = bounce_timeline_with_normalization(
+                    &plan,
+                    &output,
+                    format,
+                    normalize.then(MasteringSettings::default),
+                    normalize,
+                    Some(&media),
+                    &mut |progress| {
+                        if progress == 1.0 {
+                            completions += 1;
+                            assert!(fs::metadata(&output).unwrap().len() > 44);
+                        } else {
+                            assert_eq!(fs::read(&output).unwrap(), b"previous export");
+                        }
+                    },
+                )
+                .unwrap();
+                assert_eq!(completions, 1);
+                assert_eq!(summary.frames, BOUNCE_SAMPLE_RATE as usize);
+                assert!(
+                    crate::audio::open_audio_decoder(&output)
+                        .unwrap()
+                        .any(|v| v.abs() > 0.01)
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_dir(root.join("Scratch/bounce-temp"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn normalized_bounce_reaches_the_limiter_and_cleans_up_its_pcm() {
+        let (root, plan) = bounce_fixture("normalize");
         let settings = MasteringSettings {
             threshold_db: -6.0,
             ceiling_db: -1.0,
@@ -697,7 +910,10 @@ mod tests {
             BounceFormat::Wav,
             Some(settings),
             true,
-            &root,
+            Some(&BounceMedia {
+                root: root.clone(),
+                protected: Vec::new(),
+            }),
             &mut |fraction| progress.push(fraction),
         )
         .unwrap();
@@ -991,6 +1207,7 @@ mod tests {
                 duration_beats: 32.0,
                 trim_start_beats: 0.0,
                 trim_end_beats: 0.0,
+                printed_stereo: false,
                 is_sidechain_key: false,
                 ducks_under_key: false,
                 eq_settings: None,
@@ -1187,6 +1404,42 @@ mod mp3_tests {
         }
         let n = samples.len().max(1) as f64;
         ((low_sum / n).sqrt() as f32, (high_sum / n).sqrt() as f32)
+    }
+
+    #[test]
+    #[ignore = "decoder comparison for learned beat analysis, not a bounce quality test"]
+    fn profile_hot_mp3_decoders() {
+        let path = std::env::temp_dir().join(format!("mixcanvas-hot-{}.mp3", uuid::Uuid::new_v4()));
+        let mut bytes = Vec::new();
+        let mut sink = Mp3Sink {
+            writer: &mut bytes,
+            encoder: build_mp3_encoder().unwrap(),
+            left: Vec::new(),
+            right: Vec::new(),
+            encoded: Vec::new(),
+        };
+        let frames = BOUNCE_SAMPLE_RATE as usize * 2;
+        for i in 0..frames {
+            let v = if i % 100 < 50 { 0.999 } else { -0.999 };
+            sink.write_frame(&[v, v]).unwrap();
+        }
+        sink.finish(frames).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let a = crate::audio::open_audio_decoder(&path)
+            .unwrap()
+            .collect::<Vec<_>>();
+        let b = beat_this::load_audio(&path, BOUNCE_SAMPLE_RATE).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mismatch = a
+            .chunks_exact(2)
+            .zip(&b.samples)
+            .filter(|(f, x)| (f[0] + f[1]) * 0.5 != **x)
+            .count();
+        eprintln!(
+            "hot MP3: Rodio={} BeatThis={} different={mismatch}",
+            a.len() / 2,
+            b.samples.len()
+        );
     }
 
     /// La comparaison que fait l'oreille : le même mix, en WAV et en MP3.

@@ -6,6 +6,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     time::{Duration, UNIX_EPOCH},
 };
@@ -13,7 +14,7 @@ use std::{
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source, source::SeekError};
 
 use crate::{
-    tempo::TempoMap,
+    tempo::{TempoCursor, TempoMap},
     timeline::{TIMELINE_LANE_COUNT, TimelineRenderPlan},
 };
 
@@ -22,6 +23,9 @@ use super::delay::{DELAY_BEATS, Delay};
 use super::flanger::Flanger;
 use super::metadata::{AudioDecoder, open_audio_decoder};
 use super::reverb::Reverb;
+
+mod prefetch;
+use prefetch::{LookAhead, ReaderWorker};
 
 const FALLBACK_OUTPUT_SAMPLE_RATE: u32 = 44_100;
 pub(crate) const OUTPUT_CHANNELS: u16 = 2;
@@ -186,6 +190,8 @@ const LIMITER_THRESHOLD: f32 = OUTPUT_CEILING;
 /// While the limiter holds a signal, the result sits exactly on the bound, and
 /// rounding alone must not be reported as an overload.
 const OVERLOAD_THRESHOLD: f32 = OUTPUT_CEILING + 0.001;
+/// Ignore the tiny f32 residual as the release approaches unity (~0.009 dB).
+const REDUCTION_LAMP_GAIN: f32 = 0.999;
 const LIMITER_ATTACK_SECONDS: f32 = 0.002;
 const LIMITER_RELEASE_SECONDS: f32 = 0.12;
 
@@ -477,7 +483,7 @@ fn follow(current: f32, target: f32, seconds: f32, sample_rate: u32) -> f32 {
     target + coefficient * (current - target)
 }
 
-/// Sidechain ducker: the pumping a keyed clip imposes on everything it covers.
+/// Sidechain ducker: one stereo envelope shared by the selected receivers.
 ///
 /// It fires on a *transient* in the low end, not on its level. Measuring level
 /// was the obvious approach and the wrong one: a bassline occupies the same
@@ -540,7 +546,7 @@ impl SidechainDucker {
             (beat_seconds * DUCK_REFRACTORY_BEATS * f64::from(sample_rate)).max(1.0) as usize;
     }
 
-    /// Gain to apply to everything the key covers, from the key's own frame.
+    /// Gain for the marked receivers, computed from the key's own frame.
     ///
     /// `depth_scale` est le gain d'enveloppe de la piste-clé, de 0 à 1. La
     /// profondeur du pompage le suit : monter graduellement le volume de la
@@ -598,6 +604,7 @@ impl SidechainDucker {
         self.fast = 0.0;
         self.slow = 0.0;
         self.refractory_frames = 0;
+        self.refractory_reset = 0;
     }
 }
 
@@ -652,11 +659,14 @@ struct GrainBlend {
 struct StereoMeterState {
     left_bits: AtomicU32,
     right_bits: AtomicU32,
-    overload: AtomicU8,
+    indicators: AtomicU8,
     reset_epoch: AtomicU32,
 }
 
 impl StereoMeterState {
+    const OVERLOAD: u8 = 1;
+    const REDUCTION: u8 = 2;
+
     fn store(&self, left: f32, right: f32) {
         self.left_bits
             .store(left.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -664,21 +674,25 @@ impl StereoMeterState {
             .store(right.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    fn levels(&self) -> (f32, f32, bool) {
+    fn levels(&self) -> (f32, f32, bool, bool) {
+        let indicators = self.indicators.load(Ordering::Relaxed);
         (
             f32::from_bits(self.left_bits.load(Ordering::Relaxed)),
             f32::from_bits(self.right_bits.load(Ordering::Relaxed)),
-            self.overload.load(Ordering::Relaxed) != 0,
+            indicators & Self::OVERLOAD != 0,
+            indicators & Self::REDUCTION != 0,
         )
     }
 
-    fn set_overload(&self, overload: bool) {
-        self.overload.store(u8::from(overload), Ordering::Relaxed);
+    fn set_indicators(&self, overload: bool, reduction: bool) {
+        let flags = (if overload { Self::OVERLOAD } else { 0 })
+            | (if reduction { Self::REDUCTION } else { 0 });
+        self.indicators.store(flags, Ordering::Relaxed);
     }
 
     fn reset(&self) {
         self.store(0.0, 0.0);
-        self.set_overload(false);
+        self.set_indicators(false, false);
         self.reset_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -739,6 +753,19 @@ fn equal_power_pan(value: f32) -> (f32, f32) {
     (angle.cos(), angle.sin())
 }
 
+// Le panoramique est déjà dans le WAV stéréo. Le centre est désormais
+// transparent ; une nouvelle balance atténue seulement le côté opposé.
+fn stereo_balance(value: f32) -> (f32, f32) {
+    let opposite = (value.abs().min(1.0) * std::f32::consts::FRAC_PI_2)
+        .cos()
+        .max(0.0);
+    if value < 0.0 {
+        (1.0, opposite)
+    } else {
+        (opposite, 1.0)
+    }
+}
+
 /// Ce que la clé pèse dans la somme mono du bus, le centre valant un.
 ///
 /// Un kick poussé sur un côté n'envoie plus que la moitié de lui-même dans la
@@ -764,29 +791,37 @@ struct VolumeAutomation {
 }
 
 impl VolumeAutomation {
-    fn gain_at_frame(&self, frame: usize) -> f32 {
+    fn db_at_frame(&self, frame: usize) -> Option<f64> {
         if self.points.is_empty() {
-            return db_to_gain(Some(crate::timeline::DEFAULT_TRACK_GAIN_DB));
+            return Some(crate::timeline::DEFAULT_TRACK_GAIN_DB);
         }
         let next_index = self.points.partition_point(|point| point.frame < frame);
         match (next_index.checked_sub(1), self.points.get(next_index)) {
-            (None, Some(next)) => db_to_gain(next.gain_db),
-            (Some(previous), None) => db_to_gain(self.points[previous].gain_db),
+            (None, Some(next)) => next.gain_db,
+            (Some(previous), None) => self.points[previous].gain_db,
             (Some(previous), Some(next)) => {
                 let previous = self.points[previous];
-                if frame == next.frame {
-                    return db_to_gain(next.gain_db);
-                }
-                if next.frame <= previous.frame {
-                    return db_to_gain(next.gain_db);
+                if frame == next.frame || next.frame <= previous.frame {
+                    return next.gain_db;
                 }
                 let mix = (frame - previous.frame) as f64 / (next.frame - previous.frame) as f64;
-                let previous_db = previous.gain_db.unwrap_or(-60.0);
-                let next_db = next.gain_db.unwrap_or(-60.0);
-                db_to_gain(Some(previous_db + (next_db - previous_db) * mix))
+                crate::timeline::volume_segment_db(previous.gain_db, next.gain_db, mix)
             }
-            (None, None) => db_to_gain(Some(crate::timeline::DEFAULT_TRACK_GAIN_DB)),
+            (None, None) => Some(crate::timeline::DEFAULT_TRACK_GAIN_DB),
         }
+    }
+
+    fn gain_at_frame(&self, frame: usize) -> f32 {
+        db_to_gain(self.db_at_frame(frame))
+    }
+
+    // En aval du BAKE, le fader est un trim relatif à sa position de repos.
+    // Le nœud partagé reste inchangé pour le clip brut qui suit ou précède.
+    fn trim_at_frame(&self, frame: usize) -> f32 {
+        db_to_gain(
+            self.db_at_frame(frame)
+                .map(|db| db - crate::timeline::DEFAULT_TRACK_GAIN_DB),
+        )
     }
 }
 
@@ -1138,6 +1173,23 @@ fn filter_makeup_gain(value: f32) -> f32 {
     10_f32.powf(decibels / 20.0)
 }
 
+// One bounded disposal queue per playback engine, shared across live edits.
+// Never start a thread or wait for a free slot in the audio callback.
+const READER_QUEUE_CAPACITY: usize = TIMELINE_LANE_COUNT * 2;
+
+fn reader_disposal_queue() -> Result<SyncSender<PcmWindow>, String> {
+    let (tx, rx) = sync_channel(READER_QUEUE_CAPACITY);
+    std::thread::Builder::new()
+        .name("mixcanvas-reader-disposal".into())
+        .spawn(move || {
+            for reader in rx {
+                drop(reader);
+            }
+        })
+        .map_err(|error| format!("Could not start the audio reader worker: {error}"))?;
+    Ok(tx)
+}
+
 struct PcmWindow {
     decoder: AudioDecoder,
     source_sample_rate: u32,
@@ -1147,6 +1199,7 @@ struct PcmWindow {
     decoded_end_frame: usize,
     exhausted: bool,
     positioned: bool,
+    read_error: Option<String>,
 }
 
 impl PcmWindow {
@@ -1169,6 +1222,7 @@ impl PcmWindow {
             decoded_end_frame: 0,
             exhausted: false,
             positioned: false,
+            read_error: None,
         })
     }
 
@@ -1179,10 +1233,11 @@ impl PcmWindow {
                 previous.min(blend.current_position)
             });
         if !self.positioned
-            && self
-                .position_near(minimum_position.floor() as usize)
-                .is_err()
+            && let Err(error) = self.position_near(minimum_position.floor() as usize)
         {
+            // Ici le son manque, contrairement à la recherche facultative
+            // de corrélation WSOLA qui sait revenir à la position nominale.
+            self.read_error.get_or_insert(error);
             self.exhausted = true;
             return 0.0;
         }
@@ -1291,7 +1346,12 @@ impl PcmWindow {
         let mut left = 0.0_f32;
         let mut right = 0.0_f32;
         for channel in 0..self.source_channels {
-            let sample = self.decoder.next()?;
+            let Some(sample) = self.decoder.next() else {
+                if channel != 0 {
+                    self.read_error = Some("Incomplete audio frame.".to_owned());
+                }
+                return None;
+            };
             match channel {
                 0 => {
                     left = sample;
@@ -1330,6 +1390,12 @@ impl PcmWindow {
 }
 
 fn cubic_interpolate(before: f32, first: f32, second: f32, after: f32, mix: f32) -> f32 {
+    // Une position f64 juste sous l'entier suivant (p. ex. après Split)
+    // peut avoir une fraction arrondie à 1 en f32. À cette borne le
+    // polynôme doit rendre l'échantillon exact, sans nouvel arrondi.
+    if mix == 1.0 {
+        return second;
+    }
     let a = -0.5 * before + 1.5 * first - 1.5 * second + 0.5 * after;
     let b = before - 2.5 * first + 2.0 * second - 0.5 * after;
     let c = -0.5 * before + 0.5 * second;
@@ -1457,7 +1523,7 @@ struct GrainStartCache {
 }
 
 struct PlacedClip {
-    file_path: String,
+    file_path: Arc<str>,
     lane: usize,
     start_frame: usize,
     output_frames: usize,
@@ -1466,13 +1532,14 @@ struct PlacedClip {
     tempo_matching_enabled: bool,
     trim_start_beats: f64,
     trim_end_beats: f64,
+    printed_stereo: bool,
     is_sidechain_key: bool,
     ducks_under_key: bool,
     eq_settings: Option<crate::timeline::ClipEqSettings>,
     eq_state: ClipEqState,
     grain_cache: Option<GrainStartCache>,
     reader: Option<PcmWindow>,
-    failed: bool,
+    render_error: Option<String>,
 }
 
 impl Clone for PlacedClip {
@@ -1487,13 +1554,14 @@ impl Clone for PlacedClip {
             tempo_matching_enabled: self.tempo_matching_enabled,
             trim_start_beats: self.trim_start_beats,
             trim_end_beats: self.trim_end_beats,
+            printed_stereo: self.printed_stereo,
             is_sidechain_key: self.is_sidechain_key,
             ducks_under_key: self.ducks_under_key,
             eq_settings: self.eq_settings.clone(),
             eq_state: ClipEqState::default(),
             grain_cache: None,
             reader: None,
-            failed: false,
+            render_error: None,
         }
     }
 }
@@ -1509,18 +1577,22 @@ impl PlacedClip {
         channel: usize,
         output_sample_rate: u32,
         tempo_map: &TempoMap,
+        warnings: Option<&SyncSender<Arc<str>>>,
     ) -> f32 {
         let Some(output_frame) = timeline_frame.checked_sub(self.start_frame) else {
             return 0.0;
         };
-        if output_frame >= self.output_frames || self.failed {
+        if output_frame >= self.output_frames || self.render_error.is_some() {
             return 0.0;
         }
         if self.reader.is_none() {
-            match PcmWindow::open(Path::new(&self.file_path)) {
+            match PcmWindow::open(Path::new(self.file_path.as_ref())) {
                 Ok(reader) => self.reader = Some(reader),
-                Err(_) => {
-                    self.failed = true;
+                Err(error) => {
+                    self.render_error = Some(error);
+                    if let Some(tx) = warnings {
+                        let _ = tx.try_send(Arc::clone(&self.file_path));
+                    }
                     return 0.0;
                 }
             }
@@ -1539,6 +1611,12 @@ impl PlacedClip {
             .reader
             .as_mut()
             .map_or(0.0, |reader| reader.blended_sample(blend, channel));
+        if let Some(tx) = warnings
+            && let Some(error) = self.reader.as_mut().and_then(|r| r.read_error.take())
+        {
+            self.render_error = Some(error);
+            let _ = tx.try_send(Arc::clone(&self.file_path));
+        }
 
         if let Some(eq) = &self.eq_settings
             && eq.enabled.unwrap_or(true)
@@ -1718,10 +1796,25 @@ impl PlacedClip {
         source_seconds * f64::from(source_sample_rate)
     }
 
-    fn reset_reader(&mut self) {
-        self.reader = None;
-        self.failed = false;
+    fn retire_reader(&mut self, disposal: Option<&SyncSender<PcmWindow>>) {
+        let Some(mut reader) = self.reader.take() else {
+            return;
+        };
+        // The bounce checks for errors after the last sample, not at each join.
+        if self.render_error.is_none() {
+            self.render_error = reader.read_error.take();
+        }
+        if let Some(tx) = disposal {
+            // A saturated or disconnected queue falls back to a local drop.
+            drop(tx.try_send(reader));
+        }
+    }
+
+    fn reset_reader(&mut self, disposal: Option<&SyncSender<PcmWindow>>) {
+        self.retire_reader(disposal);
+        self.render_error = None;
         self.grain_cache = None;
+        self.eq_state = ClipEqState::default();
     }
 }
 
@@ -1772,22 +1865,37 @@ impl EffectTails {
         }
     }
 
-    /// Vide tout. Appelé sur un déplacement **voulu** de la tête de lecture, et
-    /// sur lui seul : la queue de l'endroit qu'on quitte n'a rien à faire à
-    /// l'endroit où l'on arrive, et on l'entendrait très bien. Une édition qui
-    /// reconstruit le plan, elle, ne déplace personne et ne doit rien vider.
+    // Bitcrush is upstream of the three sends. Changing it can change
+    // everything they received; the insert itself lives in the new source.
+    fn reset_changed(&mut self, [reverb, flanger, bitcrush, delay]: [bool; 4]) {
+        if reverb || bitcrush {
+            self.reverb.reset();
+            self.reverb_frames = 0;
+        }
+        if flanger || bitcrush {
+            self.flanger.reset();
+            self.flanger_frames = 0;
+        }
+        if delay || bitcrush {
+            self.delay.reset();
+            self.delay_frames = 0;
+        }
+    }
+
+    /// A deliberate seek drops every tail.
     pub(crate) fn reset(&mut self) {
-        self.reverb.reset();
-        self.flanger.reset();
-        self.delay.reset();
-        self.reverb_frames = 0;
-        self.flanger_frames = 0;
-        self.delay_frames = 0;
+        self.reset_changed([true; 4]);
     }
 }
 
 pub(crate) struct TimelineMixSource {
+    #[cfg(test)]
+    rack_stats: (usize, usize),
     clips: Vec<PlacedClip>,
+    // None for offline renders: close files synchronously before publishing.
+    reader_disposal: Option<SyncSender<PcmWindow>>,
+    look_ahead: Option<LookAhead>,
+    playback_errors: Option<SyncSender<Arc<str>>>,
     total_frames: usize,
     position_sample: usize,
     next_start_index: usize,
@@ -1811,7 +1919,7 @@ pub(crate) struct TimelineMixSource {
     /// Les effets à queue, **partagés** avec les sources qui suivront.
     ///
     /// Leurs envois sont pris **après** le filtre, le volume et le panoramique
-    /// de la piste — des départs post-fader, donc baisser une piste baisse ses
+    /// de la piste, puis le bitcrush et le Duck : baisser une piste baisse ses
     /// effets — et leurs retours se somment au master après le compresseur,
     /// avant le VU et le limiteur. Les queues échappent ainsi au pompage du
     /// sidechain, et le limiteur les voit : une longue queue ne peut pas
@@ -1820,6 +1928,9 @@ pub(crate) struct TimelineMixSource {
     /// Le verrou est pris **une fois par image**, jamais par échantillon, et il
     /// n'est jamais disputé : une seule source tire à la fois.
     tails: Arc<Mutex<EffectTails>>,
+    // Rodio forwards only a position. The engine arms this one-shot flag
+    // for a jump, never for a resume or the repositioning of a live edit.
+    jump_requested: Arc<AtomicBool>,
     /// Quelles pistes ont leur bouton enfoncé — un bit par piste.
     ///
     /// Partagé atomiquement avec la source déjà en file, comme Mute et Solo :
@@ -1872,12 +1983,12 @@ pub(crate) struct TimelineMixSource {
     /// so the limiter can link them.
     pending_frame: [f32; OUTPUT_CHANNELS as usize],
     tempo_map: TempoMap,
+    effect_tempo: TempoCursor,
     output_sample_rate: u32,
     meter: Arc<StereoMeterState>,
     meter_epoch: u32,
     meter_left_envelope: f32,
     meter_right_envelope: f32,
-    meter_pending_left: f32,
     /// Le coefficient de chute du mètre, calculé une fois.
     ///
     /// Il ne dépend que de la fréquence de sortie et d'une constante, et il
@@ -1886,6 +1997,7 @@ pub(crate) struct TimelineMixSource {
     /// pour toujours rendre le même nombre.
     meter_release: f32,
     overload_hold_frames: usize,
+    reduction_hold_frames: usize,
 }
 
 impl TimelineMixSource {
@@ -1901,12 +2013,40 @@ impl TimelineMixSource {
     pub(crate) fn disable_monitor_bound_for_bounce(&mut self) {
         self.monitor_bound_enabled = false;
     }
+
+    // Le début de la voix est arrondi au plafond par prepare_timeline.
+    // Un seek arrondi à la milliseconde ou à l'image la plus proche
+    // pourrait imprimer une image de silence avant le clip.
+    pub(super) fn start_bake(&mut self) {
+        let start = self.clips[0].start_frame;
+        self.position_sample = start * OUTPUT_CHANNELS as usize;
+        self.rebuild_active_clips(start);
+        self.monitor_bound_enabled = false;
+    }
+
+    /// Le lecteur temps réel remplace un échantillon manquant par du silence.
+    /// Avant de publier un bounce, refuser les erreurs explicites, mais pas
+    /// la fin normale du décodeur atteinte par l'interpolation ou WSOLA.
+    pub(super) fn check_read_errors(&self) -> Result<(), String> {
+        for clip in &self.clips {
+            let read_error = clip.reader.as_ref().and_then(|r| r.read_error.as_ref());
+            if let Some(error) = clip.render_error.as_ref().or(read_error) {
+                return Err(format!("Could not render {}: {error}", clip.file_path));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Clone for TimelineMixSource {
     fn clone(&self) -> Self {
         let mut source = Self {
             clips: self.clips.clone(),
+            #[cfg(test)]
+            rack_stats: (0, 0),
+            reader_disposal: self.reader_disposal.clone(),
+            look_ahead: None,
+            playback_errors: None,
             total_frames: self.total_frames,
             position_sample: self.position_sample,
             next_start_index: 0,
@@ -1928,6 +2068,7 @@ impl Clone for TimelineMixSource {
             colour: MasterColour::default(),
             colour_amount: 0.0,
             tails: Arc::clone(&self.tails),
+            jump_requested: Arc::clone(&self.jump_requested),
             bitcrushers: std::array::from_fn(|_| BitCrusher::new(self.output_sample_rate)),
             reverb_keys: Arc::clone(&self.reverb_keys),
             flanger_keys: Arc::clone(&self.flanger_keys),
@@ -1942,14 +2083,15 @@ impl Clone for TimelineMixSource {
             monitor_bound_enabled: self.monitor_bound_enabled,
             pending_frame: [0.0; OUTPUT_CHANNELS as usize],
             tempo_map: self.tempo_map.clone(),
+            effect_tempo: TempoCursor::default(),
             output_sample_rate: self.output_sample_rate,
             meter: Arc::clone(&self.meter),
             meter_epoch: self.meter.epoch(),
             meter_left_envelope: 0.0,
             meter_right_envelope: 0.0,
-            meter_pending_left: 0.0,
             meter_release: meter_release_coefficient(self.output_sample_rate),
             overload_hold_frames: 0,
+            reduction_hold_frames: 0,
         };
         source.rebuild_active_clips(source.position_sample / OUTPUT_CHANNELS as usize);
         source
@@ -1989,6 +2131,11 @@ impl TimelineMixSource {
         let meter = Arc::new(StereoMeterState::default());
         Self {
             clips,
+            #[cfg(test)]
+            rack_stats: (0, 0),
+            reader_disposal: None,
+            look_ahead: None,
+            playback_errors: None,
             total_frames,
             position_sample: 0,
             next_start_index: 0,
@@ -2010,6 +2157,7 @@ impl TimelineMixSource {
             colour: MasterColour::default(),
             colour_amount: 0.0,
             tails: Arc::new(Mutex::new(EffectTails::new(output_sample_rate))),
+            jump_requested: Arc::new(AtomicBool::new(false)),
 
             bitcrushers: std::array::from_fn(|_| BitCrusher::new(output_sample_rate)),
             reverb_keys: Arc::new(AtomicU8::new(0)),
@@ -2025,35 +2173,60 @@ impl TimelineMixSource {
             monitor_bound_enabled: true,
             pending_frame: [0.0; OUTPUT_CHANNELS as usize],
             tempo_map,
+            effect_tempo: TempoCursor::default(),
             output_sample_rate,
             meter,
             meter_epoch: 0,
             meter_left_envelope: 0.0,
             meter_right_envelope: 0.0,
-            meter_pending_left: 0.0,
             meter_release: meter_release_coefficient(output_sample_rate),
             overload_hold_frames: 0,
+            reduction_hold_frames: 0,
         }
     }
 
-    fn refresh_active_clips(&mut self, frame: usize) {
-        self.active_indices
-            .retain(|index| self.clips[*index].end_frame() > frame);
+    fn refresh_active_clips(&mut self, frame: usize, audible: u8) {
+        if self.look_ahead.is_some() {
+            self.prepare_upcoming(frame);
+        }
         while self
             .clips
             .get(self.next_start_index)
             .is_some_and(|clip| clip.start_frame <= frame)
         {
             if self.clips[self.next_start_index].end_frame() > frame {
+                if let Some(ahead) = &mut self.look_ahead {
+                    ahead.activate(
+                        self.next_start_index,
+                        &mut self.clips[self.next_start_index],
+                        audible,
+                        &self.reader_disposal,
+                    );
+                }
                 self.active_indices.push(self.next_start_index);
             }
             self.next_start_index += 1;
         }
     }
 
+    fn retire_finished_clips(&mut self, next_frame: usize) {
+        self.active_indices.retain(|&index| {
+            let clip = &mut self.clips[index];
+            if clip.end_frame() > next_frame {
+                return true;
+            }
+            clip.retire_reader(self.reader_disposal.as_ref());
+            false
+        });
+    }
+
     fn rebuild_active_clips(&mut self, frame: usize) {
+        self.effect_tempo = TempoCursor::default();
+        if let Some(ahead) = &mut self.look_ahead {
+            ahead.reset(&self.reader_disposal);
+        }
         for clip in &mut self.clips {
-            clip.reset_reader();
+            clip.reset_reader(self.reader_disposal.as_ref());
         }
         self.next_start_index = self.clips.partition_point(|clip| clip.start_frame <= frame);
         self.active_indices = (0..self.next_start_index)
@@ -2062,6 +2235,7 @@ impl TimelineMixSource {
         self.compressor.reset();
         self.ducker.reset();
         self.colour = MasterColour::default();
+        self.colour_amount = 0.0;
         self.limiter.reset();
         self.pending_frame = [0.0; OUTPUT_CHANNELS as usize];
         self.reset_meter_envelopes();
@@ -2111,7 +2285,7 @@ impl TimelineMixSource {
             .store(compressor_enabled, Ordering::Relaxed);
     }
 
-    fn meter_levels(&self) -> (f32, f32, bool) {
+    fn meter_levels(&self) -> (f32, f32, bool, bool) {
         self.meter.levels()
     }
 
@@ -2124,32 +2298,24 @@ impl TimelineMixSource {
         self.meter_epoch = self.meter.epoch();
         self.meter_left_envelope = 0.0;
         self.meter_right_envelope = 0.0;
-        self.meter_pending_left = 0.0;
+        self.reduction_hold_frames = 0;
         self.overload_hold_frames = 0;
     }
 
-    fn update_meter(&mut self, frame: usize, channel: usize, sample: f32) {
+    fn update_meter(&mut self, frame: usize, [left, right]: [f32; 2]) {
         let current_epoch = self.meter.epoch();
         if current_epoch != self.meter_epoch {
             self.meter_epoch = current_epoch;
             self.meter_left_envelope = 0.0;
             self.meter_right_envelope = 0.0;
-            self.meter_pending_left = 0.0;
+            self.reduction_hold_frames = 0;
             self.overload_hold_frames = 0;
         }
 
-        if channel == 0 {
-            self.meter_pending_left = sample.abs();
-            return;
-        }
-
-        self.meter_left_envelope = vu_envelope(
-            self.meter_left_envelope,
-            self.meter_pending_left,
-            self.meter_release,
-        );
+        self.meter_left_envelope =
+            vu_envelope(self.meter_left_envelope, left.abs(), self.meter_release);
         self.meter_right_envelope =
-            vu_envelope(self.meter_right_envelope, sample.abs(), self.meter_release);
+            vu_envelope(self.meter_right_envelope, right.abs(), self.meter_release);
         if frame.is_multiple_of(METER_PUBLISH_FRAMES) {
             self.meter
                 .store(self.meter_left_envelope, self.meter_right_envelope);
@@ -2160,13 +2326,24 @@ impl TimelineMixSource {
     /// after the limiter, on the value the hard bound had to shave off. With
     /// the limiter engaged it therefore stays dark unless a transient outruns
     /// the attack; with the limiter bypassed it lights on every clipped peak.
-    fn update_overload(&mut self, clipped: bool) {
+    fn update_indicators(&mut self, clipped: bool, limiter_enabled: bool, gain: f32) {
         if clipped {
             self.overload_hold_frames = self.output_sample_rate as usize * 3 / 4;
         } else {
             self.overload_hold_frames = self.overload_hold_frames.saturating_sub(1);
         }
-        self.meter.set_overload(self.overload_hold_frames > 0);
+        // Keep brief gain reductions visible across transport polls (200 ms).
+        self.reduction_hold_frames = if !limiter_enabled {
+            0
+        } else if gain < REDUCTION_LAMP_GAIN {
+            self.output_sample_rate as usize / 5
+        } else {
+            self.reduction_hold_frames.saturating_sub(1)
+        };
+        self.meter.set_indicators(
+            self.overload_hold_frames > 0,
+            self.reduction_hold_frames > 0,
+        );
     }
 
     fn update_filter_values(&mut self, frame: usize) {
@@ -2207,35 +2384,9 @@ impl TimelineMixSource {
     /// The two channels are produced together so the limiter can derive a
     /// single gain from the frame peak: a per-channel gain would move the
     /// stereo image whenever one side is louder than the other.
-    fn render_frame(&mut self, frame: usize) {
-        let audible = self.audible_lane_mask.load(Ordering::Relaxed);
+    fn render_frame(&mut self, frame: usize, audible: u8) {
         let mut master = [0.0_f32; OUTPUT_CHANNELS as usize];
 
-        // The key clip is silent only where it actually covers something. On
-        // its own it plays like any other clip, which is what lets a whole
-        // track serve as the key rather than a muted trigger loop.
-        let key_position = self.active_indices.iter().position(|index| {
-            let clip = &self.clips[*index];
-            clip.is_sidechain_key && audible & (1_u8 << clip.lane) != 0
-        });
-        let key_covers_something = key_position.is_some_and(|_| {
-            self.active_indices
-                .iter()
-                .filter(|index| {
-                    let clip = &self.clips[**index];
-                    // Seuls les clips désignés plongent. La clé les prenait
-                    // tous, ce qui rendait impossible la configuration à trois
-                    // pistes : la source, un clip qui pompe, et un troisième
-                    // qu'on veut intact.
-                    clip.ducks_under_key
-                        && !clip.is_sidechain_key
-                        && audible & (1_u8 << clip.lane) != 0
-                })
-                .count()
-                > 0
-        });
-        let keying = key_covers_something;
-        let mut key_frame = [0.0_f32; OUTPUT_CHANNELS as usize];
         let mut reverb_send = [0.0_f32; OUTPUT_CHANNELS as usize];
         let mut flanger_send = [0.0_f32; OUTPUT_CHANNELS as usize];
         let mut delay_send = [0.0_f32; OUTPUT_CHANNELS as usize];
@@ -2253,11 +2404,10 @@ impl TimelineMixSource {
         // bouton, et ce qu'elle balaie, elle l'emporte en entier.
         let erasing = self.effect_erase.load(Ordering::Relaxed);
         let attack = 1.0 / (REVERB_ATTACK_SECONDS * self.output_sample_rate as f32).max(1.0);
-        let beat_seconds = 60.0
-            / self.tempo_map.bpm_at_beat(
-                self.tempo_map
-                    .beat_at_seconds(frame as f64 / f64::from(self.output_sample_rate)),
-            ) as f32;
+        let bpm = self
+            .effect_tempo
+            .bpm(&self.tempo_map, frame, self.output_sample_rate);
+        let beat_seconds = 60.0 / bpm as f32;
         let release =
             1.0 / (beat_seconds * REVERB_RELEASE_BEATS * self.output_sample_rate as f32).max(1.0);
         for lane in 0..self.reverb_sends.len() {
@@ -2313,58 +2463,146 @@ impl TimelineMixSource {
             *latch = self.bitcrushers[lane].tick();
         }
 
+        // Decide from active clips, not just lane settings: adjacent clips
+        // on the same lane may have different roles, even during playback.
+        let mut key = None;
+        let mut receivers = 0_u8;
+        let mut plain = 0_u8;
+        let mut printed = [false; TIMELINE_LANE_COUNT];
+        for &index in &self.active_indices {
+            let clip = &self.clips[index];
+            let bit = 1_u8 << clip.lane;
+            if audible & bit == 0 {
+                continue;
+            }
+            printed[clip.lane] = clip.printed_stereo;
+            if clip.is_sidechain_key {
+                key.get_or_insert(index);
+            } else if clip.ducks_under_key {
+                receivers |= bit;
+            } else {
+                plain |= bit;
+            }
+        }
+        // Without an audible receiver, the key plays and sends normally.
+        let trigger = key.filter(|_| receivers != 0);
+        let trigger_only = trigger.map_or(0, |i| 1_u8 << self.clips[i].lane) & !(plain | receivers);
+        let post_insert_duck = receivers & !plain;
+        let mut levels = [1.0; TIMELINE_LANE_COUNT];
+        let mut pans = [(1.0, 1.0); TIMELINE_LANE_COUNT];
+        for lane in 0..TIMELINE_LANE_COUNT {
+            let volume = &self.volume_automation[lane];
+            levels[lane] = if printed[lane] {
+                volume.trim_at_frame(frame)
+            } else {
+                volume.gain_at_frame(frame)
+            };
+            let pan = self.pan_automation[lane].value_at_frame(frame);
+            pans[lane] = if printed[lane] {
+                stereo_balance(pan)
+            } else {
+                equal_power_pan(pan)
+            };
+        }
+        // Read the trigger once, before either channel is mixed. Both
+        // channels and every Duck clip use exactly the same gain this frame.
+        let duck = if let Some(index) = trigger {
+            let clip = &mut self.clips[index];
+            let lane = clip.lane;
+            let left = clip.sample_at(
+                frame,
+                0,
+                self.output_sample_rate,
+                &self.tempo_map,
+                self.playback_errors.as_ref(),
+            );
+            let right = clip.sample_at(
+                frame,
+                1,
+                self.output_sample_rate,
+                &self.tempo_map,
+                self.playback_errors.as_ref(),
+            );
+            let weight = if printed[lane] {
+                (pans[lane].0 + pans[lane].1) * 0.5
+            } else {
+                sidechain_pan_weight(self.pan_automation[lane].value_at_frame(frame))
+            };
+            if self.ducker.refractory_reset == 0 || frame.is_multiple_of(DUCK_TEMPO_REFRESH_FRAMES)
+            {
+                self.ducker.set_tempo(bpm, self.output_sample_rate);
+            }
+            self.ducker.process(
+                (left * levels[lane] + right * levels[lane]) * 0.5,
+                self.output_sample_rate,
+                levels[lane] * weight,
+            )
+        } else {
+            self.ducker.reset();
+            1.0
+        };
+
         for (channel, master_sample) in master.iter_mut().enumerate() {
             let mut lane_mix = [0.0_f32; TIMELINE_LANE_COUNT];
-            for active_position in 0..self.active_indices.len() {
-                let clip_index = self.active_indices[active_position];
-                let lane = self.clips[clip_index].lane;
-                if audible & (1_u8 << lane) == 0 {
+            for &clip_index in &self.active_indices {
+                let clip = &mut self.clips[clip_index];
+                let lane = clip.lane;
+                let bit = 1_u8 << lane;
+                if audible & bit == 0 || Some(clip_index) == trigger {
                     continue;
                 }
-                // The key is always rendered — it feeds the detector — but its
-                // output is withheld from the mix while it is keying.
-                let sample = self.clips[clip_index].sample_at(
+                let sample = clip.sample_at(
                     frame,
                     channel,
                     self.output_sample_rate,
                     &self.tempo_map,
+                    self.playback_errors.as_ref(),
                 );
-                if keying && Some(active_position) == key_position {
-                    // Après l'enveloppe de la piste, pas avant : le détecteur
-                    // doit entendre la clé au niveau où elle est réglée, sans
-                    // quoi son fader ne changerait rien au pompage.
-                    key_frame[channel] = sample * self.volume_automation[lane].gain_at_frame(frame);
-                    continue;
-                }
-                lane_mix[lane] += sample;
+                // The edit tolerance permits brief same-lane overlaps.
+                // A shared insert can't separate two clips once summed.
+                lane_mix[lane] += if plain & bit != 0 && clip.ducks_under_key {
+                    sample * duck
+                } else {
+                    sample
+                };
             }
 
             let mut mixed = 0.0_f32;
             for (lane, sample) in lane_mix.into_iter().enumerate() {
                 // Le panoramique agit par voie, après son volume et avant la
                 // sommation : c'est la place d'un panoramique de tranche.
-                let (left, right) =
-                    equal_power_pan(self.pan_automation[lane].value_at_frame(frame));
+                let (left, right) = pans[lane];
                 let side = if channel == 0 { left } else { right };
-                let dry = self.filter_lane_sample(lane, channel, sample)
-                    * self.volume_automation[lane].gain_at_frame(frame)
-                    * side;
+                let dry = self.filter_lane_sample(lane, channel, sample) * levels[lane] * side;
                 // Le bitcrush est un **insert** : il remplace le signal au lieu
                 // de s'y ajouter. Sommé au sec comme la reverb, on entendrait le
                 // son propre avec du grain par-dessus, alors que ce qu'on
                 // demande à cet effet est justement de remplacer le son propre.
                 //
-                // Il agit avant les deux départs, si bien qu'on entend la pièce
+                // Il agit avant les trois départs, si bien qu'on entend la pièce
                 // et le peigne **du son broyé** — l'ordre d'une chaîne réelle.
+                // At −∞, latch silence immediately, even between Crush ticks.
+                // Its clock keeps running and unrelated FX returns can decay.
                 let contribution = self.bitcrushers[lane].process(
                     dry,
                     channel,
-                    crush_latch[lane],
+                    crush_latch[lane] || levels[lane] == 0.0,
                     self.bitcrush_sends[lane],
                 );
+                // Keep the filter and sample hold ticking on zero input,
+                // but don't leak their previous samples from a hidden key
+                // or a muted lane into the dry mix or any send.
+                let bit = 1_u8 << lane;
+                if audible & !trigger_only & bit == 0 {
+                    continue;
+                }
+                // Mixed-role overlaps were already handled per clip above.
+                let contribution = if post_insert_duck & bit != 0 {
+                    contribution * duck
+                } else {
+                    contribution
+                };
                 mixed += contribution;
-                // La prise de l'envoi : après tout ce que la piste subit, donc
-                // ce qu'on entend d'elle est bien ce qui part dans la pièce.
                 reverb_send[channel] += contribution * self.reverb_sends[lane];
                 flanger_send[channel] += contribution * self.flanger_sends[lane];
                 delay_send[channel] += contribution * self.delay_sends[lane];
@@ -2372,45 +2610,8 @@ impl TimelineMixSource {
             *master_sample = if mixed.is_finite() { mixed } else { 0.0 };
         }
 
-        // Duck, then compressor, then limiter: the console order, the sidechain
-        // belonging to the mix and the master processors to what leaves it.
-        // Worth knowing while mixing: a compressor lifts what the duck just
-        // pushed down, so switching COMP on softens the pump a little.
-        if keying {
-            if frame.is_multiple_of(DUCK_TEMPO_REFRESH_FRAMES) {
-                let seconds = frame as f64 / f64::from(self.output_sample_rate);
-                let beat = self.tempo_map.beat_at_seconds(seconds);
-                self.ducker
-                    .set_tempo(self.tempo_map.bpm_at_beat(beat), self.output_sample_rate);
-            }
-            // La profondeur suit ce que la clé pèse réellement dans le mix :
-            // son niveau réglé, ce qui permet d'écrire une progression de
-            // pompage en montant son enveloppe, et sa place dans le champ
-            // stéréo, un kick sur un côté ne poussant pas la somme comme un
-            // kick au milieu.
-            let key_gain = key_position
-                .map(|position| {
-                    let lane = self.clips[self.active_indices[position]].lane;
-                    self.volume_automation[lane].gain_at_frame(frame)
-                        * sidechain_pan_weight(self.pan_automation[lane].value_at_frame(frame))
-                })
-                .unwrap_or(1.0);
-            let duck = self.ducker.process(
-                (key_frame[0] + key_frame[1]) * 0.5,
-                self.output_sample_rate,
-                key_gain,
-            );
-            for sample in &mut master {
-                *sample *= duck;
-            }
-        } else {
-            self.ducker.reset();
-        }
-
-        // Master chain: compressor, colour, meters, limiter, then the bound.
-        // The compressor and the colour shape the mix and belong to its sound,
-        // so the VU shows their result; the limiter is protection, so the VU
-        // stays ahead of it and `OL` is measured behind it.
+        // Master chain: compressor, colour, returns, limiter, bound, meters.
+        // Only OL taps the post-limit signal before the final safety bound.
         let compressor_enabled = self.compressor_enabled.load(Ordering::Relaxed);
         let compressor_gain = self.compressor.process(
             (master[0] + master[1]) * 0.5,
@@ -2437,9 +2638,17 @@ impl TimelineMixSource {
         // puis s'arrête d'être calculé : sans ces décomptes, leurs lignes
         // tourneraient sur du silence pendant tout le mix.
         //
-        // L'Arc est cloné avant la prise du verrou : `self` doit rester libre,
-        // et un incrément atomique par image ne se mesure pas.
+        // Tests count contended acquisitions without changing production locking.
         let tails = Arc::clone(&self.tails);
+        #[cfg(test)]
+        let mut tails = {
+            self.rack_stats.0 += 1;
+            tails.try_lock().unwrap_or_else(|_| {
+                self.rack_stats.1 += 1;
+                tails.lock().unwrap_or_else(|p| p.into_inner())
+            })
+        };
+        #[cfg(not(test))]
         let mut tails = tails
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2493,15 +2702,15 @@ impl TimelineMixSource {
         }
         drop(tails);
 
-        self.update_meter(frame, 0, master[0]);
-        self.update_meter(frame, 1, master[1]);
+        self.finish_master_frame(frame, master);
+    }
 
+    fn finish_master_frame(&mut self, frame: usize, master: [f32; OUTPUT_CHANNELS as usize]) {
         let frame_peak = master[0].abs().max(master[1].abs());
-        let gain = self.limiter.process(
-            frame_peak,
-            self.output_sample_rate,
-            self.limiter_enabled.load(Ordering::Relaxed),
-        );
+        let enabled = self.limiter_enabled.load(Ordering::Relaxed);
+        let gain = self
+            .limiter
+            .process(frame_peak, self.output_sample_rate, enabled);
 
         // `OL` is measured here, after the limiter and before the hard bound:
         // it lights only when the bound truly had to shave the signal.
@@ -2520,7 +2729,22 @@ impl TimelineMixSource {
                 limited
             };
         }
-        self.update_overload(clipped);
+        self.update_meter(frame, self.pending_frame);
+        self.update_indicators(clipped, enabled, gain);
+    }
+}
+
+impl Drop for TimelineMixSource {
+    fn drop(&mut self) {
+        if let Some(ahead) = &mut self.look_ahead {
+            ahead.reset(&self.reader_disposal);
+        }
+        // Rodio can replace a mix mid-clip (live edit or stop).
+        if let Some(tx) = &self.reader_disposal {
+            for &index in &self.active_indices {
+                self.clips[index].retire_reader(Some(tx));
+            }
+        }
     }
 }
 
@@ -2536,13 +2760,17 @@ impl Iterator for TimelineMixSource {
         let frame = self.position_sample / OUTPUT_CHANNELS as usize;
         let channel = self.position_sample % OUTPUT_CHANNELS as usize;
         if channel == 0 {
-            self.refresh_active_clips(frame);
+            let audible = self.audible_lane_mask.load(Ordering::Relaxed);
+            self.refresh_active_clips(frame, audible);
             self.update_filter_values(frame);
-            self.render_frame(frame);
+            self.render_frame(frame, audible);
         }
 
         let output = self.pending_frame[channel];
         self.position_sample += 1;
+        if channel == OUTPUT_CHANNELS as usize - 1 {
+            self.retire_finished_clips(frame + 1);
+        }
         Some(output)
     }
 
@@ -2580,11 +2808,20 @@ impl Source for TimelineMixSource {
         let frame = duration_to_frame(position, self.output_sample_rate).min(self.total_frames);
         self.position_sample = frame.saturating_mul(OUTPUT_CHANNELS as usize);
         self.rebuild_active_clips(frame);
-        // Les queues ne sont **pas** vidées ici. Ce `try_seek` sert aussi bien
-        // à un déplacement voulu qu'au repositionnement qui suit une édition —
-        // et dans ce second cas, vider tuerait la queue de la passe qu'on vient
-        // tout juste d'écrire. C'est au moteur, qui sait pourquoi il déplace,
-        // d'appeler `EffectTails::reset`.
+        if self.jump_requested.swap(false, Ordering::Relaxed) {
+            // Reset on the source side of Rodio's acknowledgement, before
+            // a single destination sample can enter the shared rack.
+            self.tails.lock().unwrap_or_else(|p| p.into_inner()).reset();
+        }
+        // No history from the old position. The first render_frame reads the
+        // destination's recorded sends, live pads and eraser normally.
+        self.filter_states.fill(LaneFilterState::default());
+        self.filter_values =
+            std::array::from_fn(|lane| self.filter_automation[lane].value_at_frame(frame));
+        self.reverb_sends.fill(0.0);
+        self.flanger_sends.fill(0.0);
+        self.bitcrush_sends.fill(0.0);
+        self.delay_sends.fill(0.0);
         for crusher in &mut self.bitcrushers {
             crusher.reset();
         }
@@ -2592,9 +2829,15 @@ impl Source for TimelineMixSource {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheUpdate {
+    Play,
+    LiveEdit,
+}
+
 #[derive(Clone)]
 struct CachedTimeline {
-    signature: u64,
+    signature: PlaybackSignature,
     tempo_signature: u64,
     end_beat: f64,
     duration: Duration,
@@ -2603,6 +2846,9 @@ struct CachedTimeline {
 
 #[derive(Default)]
 pub struct TimelinePlaybackEngine {
+    playback_errors: Option<Receiver<Arc<str>>>,
+    reader_worker: Option<ReaderWorker>,
+    reader_disposal: Option<SyncSender<PcmWindow>>,
     output: Option<MixerDeviceSink>,
     player: Option<Player>,
     cached: Option<CachedTimeline>,
@@ -2625,20 +2871,7 @@ impl TimelinePlaybackEngine {
         plan: &TimelineRenderPlan,
         position_beat: f64,
     ) -> Result<Duration, String> {
-        let signature = playback_signature(plan);
-        if let Some(cache) = &self.cached {
-            cache.source.set_audible_lane_mask(plan.audible_lane_mask);
-            cache.source.set_limiter_enabled(plan.limiter_enabled);
-            cache.source.set_compressor_enabled(plan.compressor_enabled);
-        }
-        if self.cached.as_ref().map(|cache| cache.signature) != Some(signature) {
-            self.replace_cached_timeline(plan, true)?;
-        } else {
-            self.ensure_output()?;
-            if self.player_ref()?.empty() {
-                self.queue_cached()?;
-            }
-        }
+        self.prepare_output(plan, CacheUpdate::Play)?;
 
         let cache = self.cached_ref()?;
         let target = Duration::from_secs_f64(plan.tempo_map.seconds_at_beat(position_beat))
@@ -2651,26 +2884,19 @@ impl TimelinePlaybackEngine {
         Ok(target)
     }
 
-    pub fn refresh_while_playing(
+    pub fn replace_playing_mix(
         &mut self,
         plan: &TimelineRenderPlan,
-        previous_tempo_map: &TempoMap,
-        previous_end_beat: f64,
-    ) -> Result<Option<Duration>, String> {
-        let Some((position, true)) = self.transport_position(previous_tempo_map, previous_end_beat)
-        else {
-            return Ok(None);
-        };
-        let position_beat = previous_tempo_map.beat_at_seconds(position.as_secs_f64());
-
-        self.replace_cached_timeline(plan, false)?;
+        position_beat: f64,
+    ) -> Result<Duration, String> {
+        self.prepare_output(plan, CacheUpdate::LiveEdit)?;
         let target = Duration::from_secs_f64(plan.tempo_map.seconds_at_beat(position_beat))
             .min(self.cached_ref()?.duration);
         self.player_ref()?
             .try_seek(target)
             .map_err(|error| format!("Could not position the mix: {error}"))?;
         self.player_ref()?.play();
-        Ok(Some(target))
+        Ok(target)
     }
 
     pub fn pause(&self) -> Option<Duration> {
@@ -2700,6 +2926,7 @@ impl TimelinePlaybackEngine {
     }
 
     pub fn release_output(&mut self) {
+        self.playback_errors = None;
         if let Some(player) = &self.player {
             player.stop();
         }
@@ -2710,10 +2937,19 @@ impl TimelinePlaybackEngine {
         self.output = None;
     }
 
-    pub fn meter_levels(&self) -> (f32, f32, bool) {
+    pub fn meter_levels(&self) -> (f32, f32, bool, bool) {
         self.cached
             .as_ref()
-            .map_or((0.0, 0.0, false), |cache| cache.source.meter_levels())
+            .map_or((0.0, 0.0, false, false), |cache| {
+                cache.source.meter_levels()
+            })
+    }
+
+    pub fn take_playback_warning(&self) -> Option<String> {
+        let path = self.playback_errors.as_ref()?.try_recv().ok()?;
+        Some(format!(
+            "Could not read {path}. Part of the mix may be silent. Check the audio file."
+        ))
     }
 
     pub fn set_audible_lane_mask(&self, audible_lane_mask: u8) {
@@ -2783,10 +3019,10 @@ impl TimelinePlaybackEngine {
         tempo_map: &TempoMap,
         end_beat: f64,
     ) -> Result<Option<Duration>, String> {
-        if !self.matches_timing(tempo_map, end_beat) {
-            return Ok(None);
-        }
-        if self.player.is_none() {
+        if !self.matches_timing(tempo_map, end_beat) || self.player.is_none() {
+            // Preview released the output, or the paused plan is obsolete.
+            // There is no matching queued source to receive this jump.
+            self.reset_effect_tails();
             return Ok(None);
         }
         if self.player.as_ref().is_some_and(Player::empty) {
@@ -2798,19 +3034,18 @@ impl TimelinePlaybackEngine {
             .ok_or_else(|| "The timeline audio output is not running.".to_owned())?;
         let target = Duration::from_secs_f64(tempo_map.seconds_at_beat(position_beat))
             .min(self.cached_ref()?.duration);
-        player
-            .try_seek(target)
-            .map_err(|error| format!("Could not position the mix: {error}"))?;
-        // Ici, et seulement ici, les queues sont vidées : c'est le seul
-        // déplacement que l'utilisateur a **voulu**. La queue de l'endroit
-        // qu'on quitte n'a rien à faire à l'endroit où l'on arrive, et on
-        // l'entendrait très bien. Le repositionnement qui suit une édition, lui,
-        // ne déplace personne et laisse les queues sonner.
-        self.reset_effect_tails();
+        let jump = &self.cached_ref()?.source.jump_requested;
+        jump.store(true, Ordering::Relaxed);
+        let result = player.try_seek(target);
+        // The queue may have ended between empty() and try_seek().
+        if jump.swap(false, Ordering::Relaxed) {
+            self.reset_effect_tails();
+        }
+        result.map_err(|error| format!("Could not position the mix: {error}"))?;
         Ok(Some(target))
     }
 
-    /// Vide les queues des effets. Réservé aux déplacements voulus.
+    /// Vide toutes les queues lors d’un déplacement volontaire.
     fn reset_effect_tails(&self) {
         if let Some((_, tails)) = &self.tails {
             tails
@@ -2820,17 +3055,35 @@ impl TimelinePlaybackEngine {
         }
     }
 
-    pub fn transport_position(
-        &self,
-        tempo_map: &TempoMap,
-        end_beat: f64,
-    ) -> Option<(Duration, bool)> {
-        if !self.matches_timing(tempo_map, end_beat) {
+    fn playing_mix(&self) -> Option<(&Player, &CachedTimeline)> {
+        let player = self.player.as_ref()?;
+        if player.empty() || player.is_paused() {
             return None;
         }
-        let player = self.player.as_ref()?;
-        let playing = !player.empty() && !player.is_paused();
-        Some((self.player_position(player), playing))
+        Some((player, self.cached.as_ref()?))
+    }
+
+    /// Immutable handles only: no copying the table on transport polls.
+    pub(crate) fn playing_timing(&self) -> Option<(TempoMap, f64)> {
+        let (_, mix) = self.playing_mix()?;
+        Some((mix.source.tempo_map.clone(), mix.end_beat))
+    }
+
+    /// Read the beat against the mix in the player, not a later DB revision.
+    pub fn playing_beat(&self) -> Option<f64> {
+        let (player, mix) = self.playing_mix()?;
+        Some(
+            mix.source
+                .tempo_map
+                .beat_at_seconds(player.get_pos().as_secs_f64()),
+        )
+    }
+
+    /// An empty session or a failed refresh must never replay the old queue.
+    pub fn discard_mix(&mut self) {
+        self.release_output();
+        self.cached = None;
+        self.tails = None;
     }
 
     fn matches_timing(&self, tempo_map: &TempoMap, end_beat: f64) -> bool {
@@ -2850,40 +3103,90 @@ impl TimelinePlaybackEngine {
         }
     }
 
-    fn replace_cached_timeline(
+    // Keep the cache decision independent of the device. Only Play can
+    // reuse a paused source; a live edit has to replace the queued mix.
+    fn update_cache(
         &mut self,
         plan: &TimelineRenderPlan,
-        verify_files: bool,
-    ) -> Result<(), String> {
-        self.ensure_output()?;
-        let output_sample_rate = self
-            .output
-            .as_ref()
-            .map(|output| output.config().sample_rate().get())
-            .unwrap_or(FALLBACK_OUTPUT_SAMPLE_RATE);
-        let mut source = prepare_timeline(plan, verify_files, output_sample_rate)?;
-        // Les queues survivent à la reconstruction. Elles ne sont refaites que
-        // si la fréquence de sortie a changé, auquel cas les longueurs de ligne
-        // ne voudraient plus rien dire.
-        let tails = match self.tails.take() {
-            Some((rate, tails)) if rate == output_sample_rate => tails,
-            _ => Arc::new(Mutex::new(EffectTails::new(output_sample_rate))),
-        };
-        source.share_tails(Arc::clone(&tails));
-        self.tails = Some((output_sample_rate, tails));
+        output_sample_rate: u32,
+        mode: CacheUpdate,
+    ) -> Result<bool, String> {
+        let signature = playback_signature(plan);
+        if mode == CacheUpdate::Play
+            && let Some(cache) = &self.cached
+            && cache.signature == signature
+            && cache.source.output_sample_rate == output_sample_rate
+        {
+            cache.source.set_audible_lane_mask(plan.audible_lane_mask);
+            cache.source.set_limiter_enabled(plan.limiter_enabled);
+            cache.source.set_compressor_enabled(plan.compressor_enabled);
+            return Ok(false);
+        }
+
+        let mut source = prepare_timeline(plan, mode == CacheUpdate::Play, output_sample_rate)?;
+        // When the last clip is muted, start with a silent rack. The old
+        // queue can still be draining; do not share its delay/reverb lines.
+        if !plan.clips.is_empty()
+            && let Some((rate, tails)) = &self.tails
+            && *rate == output_sample_rate
+        {
+            // During live writing the tail is precisely what we must keep.
+            // After a paused edit, discard only obsolete effect histories.
+            if mode == CacheUpdate::Play
+                && let Some(cache) = &self.cached
+                && cache.signature.effects != signature.effects
+            {
+                let changed =
+                    std::array::from_fn(|i| cache.signature.effects[i] != signature.effects[i]);
+                tails
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .reset_changed(changed);
+            }
+            source.share_tails(Arc::clone(tails));
+        }
+        self.tails = Some((output_sample_rate, Arc::clone(&source.tails)));
         self.cached = Some(CachedTimeline {
-            signature: playback_signature(plan),
+            signature,
             tempo_signature: plan.tempo_map.signature(),
             end_beat: plan.end_beat,
             duration: source.duration(),
             source,
         });
-        self.queue_cached()
+        Ok(true)
+    }
+
+    fn prepare_output(
+        &mut self,
+        plan: &TimelineRenderPlan,
+        mode: CacheUpdate,
+    ) -> Result<(), String> {
+        self.ensure_output()?;
+        let rate = self
+            .output
+            .as_ref()
+            .map(|o| o.config().sample_rate().get())
+            .unwrap_or(FALLBACK_OUTPUT_SAMPLE_RATE);
+        if self.update_cache(plan, rate, mode)? || self.player_ref()?.empty() {
+            self.queue_cached()?;
+        }
+        Ok(())
     }
 
     fn queue_cached(&mut self) -> Result<(), String> {
         self.ensure_output()?;
-        let source = self.cached_ref()?.source.clone();
+        let mut source = self.cached_ref()?.source.clone();
+        if self.reader_disposal.is_none() {
+            self.reader_disposal = Some(reader_disposal_queue()?);
+        }
+        source.reader_disposal = self.reader_disposal.clone();
+        if self.reader_worker.is_none() {
+            self.reader_worker = Some(ReaderWorker::new()?);
+        }
+        source.look_ahead = self.reader_worker.clone().map(LookAhead::new);
+        let (tx, rx) = sync_channel(1);
+        source.playback_errors = Some(tx);
+        self.playback_errors = Some(rx);
         let player = self.player_ref()?;
         player.stop();
         player.append(source);
@@ -2963,7 +3266,7 @@ pub(crate) fn prepare_timeline(
             return Err("This clip's audio track is not valid.".to_owned());
         }
         clips.push(PlacedClip {
-            file_path: clip.file_path.clone(),
+            file_path: Arc::from(clip.file_path.as_str()),
             lane,
             start_frame,
             output_frames,
@@ -2972,13 +3275,14 @@ pub(crate) fn prepare_timeline(
             tempo_matching_enabled: clip.tempo_matching_enabled,
             trim_start_beats: clip.trim_start_beats,
             trim_end_beats: clip.trim_end_beats,
+            printed_stereo: clip.printed_stereo,
             is_sidechain_key: clip.is_sidechain_key,
             ducks_under_key: clip.ducks_under_key,
             eq_settings: clip.eq_settings.clone(),
             eq_state: ClipEqState::default(),
             grain_cache: None,
             reader: None,
-            failed: false,
+            render_error: None,
         });
     }
 
@@ -3034,20 +3338,9 @@ pub(crate) fn prepare_timeline(
         });
     }
 
-    // Les deux effets joués se convertissent de la même façon : mêmes nœuds,
-    // même passage des beats aux images. Une boucle plutôt que deux blocs
-    // jumeaux, pour qu'ils ne puissent pas diverger.
     let mut played_automation: [[SendAutomation; TIMELINE_LANE_COUNT]; 4] =
         std::array::from_fn(|_| std::array::from_fn(|_| SendAutomation::default()));
-    for (slot, nodes) in [
-        &plan.reverb_nodes,
-        &plan.flanger_nodes,
-        &plan.bitcrush_nodes,
-        &plan.delay_nodes,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (slot, nodes) in effect_curves(plan).into_iter().enumerate() {
         for node in nodes {
             let lane = usize::try_from(node.lane)
                 .map_err(|_| "The effect node lane is invalid.".to_owned())?;
@@ -3106,9 +3399,7 @@ fn stretch_duration_ratio(source_bpm: f64, project_bpm: f64) -> f64 {
 /// niveau en n'affichant que les deux tiers de la barre — le mètre annonçait
 /// un niveau confortable pendant que le limiteur travaillait.
 ///
-/// Une crête est maintenant prise telle quelle, à l'échantillon. Ce que la
-/// barre montre est le plus haut niveau atteint récemment, ce qui est la seule
-/// chose qu'on lui demande avant l'écrêtage.
+/// Chaque barre suit les crêtes du canal réellement envoyé en sortie.
 fn meter_release_coefficient(sample_rate: u32) -> f32 {
     (-1.0 / (sample_rate as f32 * VU_RELEASE_SECONDS)).exp()
 }
@@ -3124,7 +3415,9 @@ fn validate_plan(plan: &TimelineRenderPlan) -> Result<(), String> {
     if !plan.project_bpm.is_finite() || !(40.0..=300.0).contains(&plan.project_bpm) {
         return Err("The project BPM is not valid.".to_owned());
     }
-    if !plan.end_beat.is_finite() || plan.end_beat <= 0.0 || plan.clips.is_empty() {
+    // render_plan rejects a truly empty timeline. A positive duration
+    // with no voices is the seekable silence of an all-muted timeline.
+    if !plan.end_beat.is_finite() || plan.end_beat <= 0.0 {
         return Err("Add at least one clip before starting the timeline.".to_owned());
     }
     let seconds = plan.tempo_map.seconds_at_beat(plan.end_beat);
@@ -3147,13 +3440,31 @@ fn validate_stretch_ratio(ratio: f64, file_path: &str) -> Result<(), String> {
     ))
 }
 
-fn playback_signature(plan: &TimelineRenderPlan) -> u64 {
+// The renderer and the cache must visit the same four recorded curves.
+// Separate slots distinguish identical points assigned to different effects.
+fn effect_curves(plan: &TimelineRenderPlan) -> [&[crate::timeline::TimelineReverbNode]; 4] {
+    [
+        &plan.reverb_nodes,
+        &plan.flanger_nodes,
+        &plan.bitcrush_nodes,
+        &plan.delay_nodes,
+    ]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PlaybackSignature {
+    mix: u64,
+    effects: [u64; 4],
+}
+
+fn playback_signature(plan: &TimelineRenderPlan) -> PlaybackSignature {
     let mut hasher = DefaultHasher::new();
     plan.project_bpm.to_bits().hash(&mut hasher);
     plan.tempo_map.signature().hash(&mut hasher);
     plan.end_beat.to_bits().hash(&mut hasher);
     for clip in &plan.clips {
         clip.id.hash(&mut hasher);
+        clip.printed_stereo.hash(&mut hasher);
         clip.lane.hash(&mut hasher);
         clip.file_path.hash(&mut hasher);
         clip.source_bpm.to_bits().hash(&mut hasher);
@@ -3212,7 +3523,20 @@ fn playback_signature(plan: &TimelineRenderPlan) -> u64 {
         node.value.to_bits().hash(&mut hasher);
         node.tension.to_bits().hash(&mut hasher);
     }
-    hasher.finish()
+    let effects = effect_curves(plan).map(|nodes| {
+        let mut hash = DefaultHasher::new();
+        nodes.len().hash(&mut hash);
+        for node in nodes {
+            node.lane.hash(&mut hash);
+            node.beat.to_bits().hash(&mut hash);
+            node.value.to_bits().hash(&mut hash);
+        }
+        hash.finish()
+    });
+    PlaybackSignature {
+        mix: hasher.finish(),
+        effects,
+    }
 }
 
 fn seconds_to_frames(seconds: f64, sample_rate: u32) -> Result<usize, String> {
@@ -3227,6 +3551,15 @@ fn seconds_to_frames(seconds: f64, sample_rate: u32) -> Result<usize, String> {
 fn duration_to_frame(duration: Duration, sample_rate: u32) -> usize {
     (duration.as_secs_f64() * f64::from(sample_rate)).round() as usize
 }
+
+#[cfg(test)]
+mod effect_cache_tests;
+
+#[cfg(test)]
+mod reader_tests;
+
+#[cfg(test)]
+mod sidechain_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3282,7 +3615,7 @@ mod tests {
     fn placed_clip(start_frame: usize, output_frames: usize) -> PlacedClip {
         PlacedClip {
             tempo_matching_enabled: true,
-            file_path: "test.mp3".to_owned(),
+            file_path: "test.mp3".into(),
             lane: 0,
             start_frame,
             output_frames,
@@ -3290,13 +3623,14 @@ mod tests {
             source_bpm: 120.0,
             trim_start_beats: 0.0,
             trim_end_beats: 0.0,
+            printed_stereo: false,
             is_sidechain_key: false,
             ducks_under_key: false,
             eq_settings: None,
             eq_state: ClipEqState::default(),
             grain_cache: None,
             reader: None,
-            failed: false,
+            render_error: None,
         }
     }
 
@@ -3329,7 +3663,7 @@ mod tests {
         }
         let before =
             clip.source_position_at_timeline_frame(clip.start_frame + 88_200, 44_100, 44_100, &map);
-        clip.reset_reader();
+        clip.reset_reader(None);
         assert_eq!(
             clip.source_position_at_timeline_frame(clip.start_frame + 88_200, 44_100, 44_100, &map),
             before
@@ -3370,6 +3704,7 @@ mod tests {
                 duration_beats: 100.0 / 30.0,
                 trim_start_beats: 0.0,
                 trim_end_beats: 0.0,
+                printed_stereo: false,
                 is_sidechain_key: false,
                 ducks_under_key: false,
                 eq_settings: None,
@@ -4193,6 +4528,15 @@ mod tests {
     }
 
     #[test]
+    fn cubic_interpolation_keeps_the_exact_sample_at_a_rounded_boundary() {
+        let position = 24_098.0_f64 - 1.0e-10;
+        let fraction = position.fract() as f32;
+        assert_eq!(fraction, 1.0);
+        assert_eq!(cubic_interpolate(0.1, 0.2, 0.35, 0.8, fraction), 0.35);
+        assert_eq!(cubic_interpolate(0.2, 0.35, 0.8, -0.1, 0.0), 0.35);
+    }
+
+    #[test]
     fn smooth_crossfade_is_complementary_and_has_soft_edges() {
         assert_eq!(smooth_crossfade(0.0), 0.0);
         assert_eq!(smooth_crossfade(1.0), 1.0);
@@ -4392,6 +4736,7 @@ mod tests {
                     duration_beats: temps,
                     trim_start_beats: 0.0,
                     trim_end_beats: 0.0,
+                    printed_stereo: false,
                     is_sidechain_key: false,
                     ducks_under_key: false,
                     eq_settings: None,
@@ -4520,6 +4865,7 @@ mod tests {
                 duration_beats: temps,
                 trim_start_beats: 0.0,
                 trim_end_beats: 0.0,
+                printed_stereo: false,
                 is_sidechain_key: false,
                 ducks_under_key: false,
                 eq_settings: None,
@@ -4803,9 +5149,8 @@ mod tests {
         assert_eq!(emptied, 0.0, "un seek voulu doit vider la pièce");
     }
 
-    #[test]
-    fn master_meter_preserves_independent_stereo_levels() {
-        let mut source = TimelineMixSource::new(
+    fn meter_source() -> TimelineMixSource {
+        TimelineMixSource::new(
             Vec::new(),
             44_100,
             0b111,
@@ -4824,56 +5169,70 @@ mod tests {
                 bitcrush: std::array::from_fn(|_| SendAutomation::default()),
                 delay: std::array::from_fn(|_| SendAutomation::default()),
             },
-        );
-        for frame in 0..44_100 {
-            source.update_meter(frame, 0, 1.0);
-            source.update_meter(frame, 1, 0.25);
-        }
-        let (left, right, overload) = source.meter_levels();
-
-        assert!(left > 0.98);
-        assert!((0.24..=0.25).contains(&right));
-        // The needles follow the master, but `OL` is not their business: it is
-        // raised further down the chain, once the output bound has acted.
-        assert!(!overload);
-
-        source.reset_meter();
-        assert_eq!(source.meter_levels(), (0.0, 0.0, false));
+        )
     }
 
     #[test]
-    fn overload_reports_what_the_output_bound_had_to_shave() {
-        let mut source = TimelineMixSource::new(
-            Vec::new(),
-            44_100,
-            0b111,
-            MasterDynamics {
-                compressor_enabled: false,
-                limiter_enabled: true,
-            },
-            constant_tempo(),
-            FALLBACK_OUTPUT_SAMPLE_RATE,
-            LaneAutomation {
-                volume: unity_automation(),
-                pan: centred_pan_automation(),
-                filter: bypass_filter_automation(),
-                reverb: std::array::from_fn(|_| SendAutomation::default()),
-                flanger: std::array::from_fn(|_| SendAutomation::default()),
-                bitcrush: std::array::from_fn(|_| SendAutomation::default()),
-                delay: std::array::from_fn(|_| SendAutomation::default()),
-            },
-        );
+    fn master_meter_preserves_independent_stereo_levels() {
+        let mut source = meter_source();
+        source.finish_master_frame(0, [0.75, -0.25]);
+        assert_eq!(source.meter_levels(), (0.75, 0.25, false, false));
 
-        source.update_overload(true);
-        assert!(source.meter_levels().2);
+        source.reset_meter();
+        assert_eq!(source.meter_levels(), (0.0, 0.0, false, false));
+    }
 
-        // The lamp holds for a moment so a brief clip stays visible.
-        for _ in 0..(FALLBACK_OUTPUT_SAMPLE_RATE as usize / 2) {
-            source.update_overload(false);
+    #[test]
+    fn master_meter_reports_post_limit_stereo_without_overload_after_attack() {
+        let source = meter_source();
+        let mut queued = source.clone();
+        // Settle the limiter before the first measured frame. The quieter
+        // channel proves we're seeing linked gain, not just the safety clamp.
+        for _ in 0..FALLBACK_OUTPUT_SAMPLE_RATE {
+            queued
+                .limiter
+                .process(2.0, FALLBACK_OUTPUT_SAMPLE_RATE, true);
         }
+        queued.finish_master_frame(0, [2.0, -0.5]);
+        let (left, right, overload, reduction) = source.meter_levels();
+        assert!((left - OUTPUT_CEILING).abs() < 0.0001);
+        assert!((right - OUTPUT_CEILING / 4.0).abs() < 0.0001);
+        assert_eq!([left, -right], queued.pending_frame);
+        assert!(reduction && !overload);
+
+        source.set_limiter_enabled(false);
+        queued.finish_master_frame(1, [0.0, 0.0]);
+        assert!(!source.meter_levels().3);
+    }
+
+    #[test]
+    fn master_meter_distinguishes_attack_overshoot_from_bypass_and_reset() {
+        let mut source = meter_source();
+        source.finish_master_frame(0, [2.0, 0.0]);
+        assert_eq!(source.meter_levels(), (OUTPUT_CEILING, 0.0, true, true));
+
+        source.rebuild_active_clips(METER_PUBLISH_FRAMES);
+        source.finish_master_frame(METER_PUBLISH_FRAMES, [0.0, 0.0]);
+        assert_eq!(source.meter_levels(), (0.0, 0.0, false, false));
+
+        source.set_limiter_enabled(false);
+        source.finish_master_frame(2 * METER_PUBLISH_FRAMES, [0.0, 2.0]);
+        assert_eq!(source.meter_levels(), (0.0, OUTPUT_CEILING, true, false));
+    }
+
+    #[test]
+    fn meter_lamps_hold_short_events_then_clear_despite_release_rounding() {
+        let mut source = meter_source();
+        source.update_indicators(true, true, 0.9);
+        for _ in 1..FALLBACK_OUTPUT_SAMPLE_RATE / 5 {
+            source.update_indicators(false, true, 0.9999);
+        }
+        assert!(source.meter_levels().3);
+        source.update_indicators(false, true, 0.9999);
+        assert!(!source.meter_levels().3);
         assert!(source.meter_levels().2);
-        for _ in 0..FALLBACK_OUTPUT_SAMPLE_RATE as usize {
-            source.update_overload(false);
+        for _ in 0..FALLBACK_OUTPUT_SAMPLE_RATE {
+            source.update_indicators(false, true, 1.0);
         }
         assert!(!source.meter_levels().2);
     }
@@ -4903,36 +5262,16 @@ mod tests {
 
     #[test]
     fn queued_clone_publishes_levels_to_the_cached_timeline() {
-        let source = TimelineMixSource::new(
-            Vec::new(),
-            44_100,
-            0b111,
-            MasterDynamics {
-                compressor_enabled: false,
-                limiter_enabled: true,
-            },
-            constant_tempo(),
-            FALLBACK_OUTPUT_SAMPLE_RATE,
-            LaneAutomation {
-                volume: unity_automation(),
-                pan: centred_pan_automation(),
-                filter: bypass_filter_automation(),
-                reverb: std::array::from_fn(|_| SendAutomation::default()),
-                flanger: std::array::from_fn(|_| SendAutomation::default()),
-                bitcrush: std::array::from_fn(|_| SendAutomation::default()),
-                delay: std::array::from_fn(|_| SendAutomation::default()),
-            },
-        );
+        let source = meter_source();
         let mut queued = source.clone();
         for frame in 0..=METER_PUBLISH_FRAMES {
-            queued.update_meter(frame, 0, 0.5);
-            queued.update_meter(frame, 1, 0.25);
+            queued.finish_master_frame(frame, [0.5, 0.25]);
         }
 
-        let (left, right, overload) = source.meter_levels();
+        let (left, right, overload, reduction) = source.meter_levels();
         assert!(left > 0.0);
         assert!(right > 0.0);
-        assert!(!overload);
+        assert!(!overload && !reduction);
     }
 
     #[test]
@@ -5091,6 +5430,51 @@ mod tests {
     }
 
     #[test]
+    fn volume_silence_covers_every_frame_without_muting_a_finite_floor() {
+        let automation = VolumeAutomation {
+            points: vec![
+                VolumeFramePoint {
+                    frame: 0,
+                    gain_db: Some(0.0),
+                },
+                VolumeFramePoint {
+                    frame: 100,
+                    gain_db: None,
+                },
+                VolumeFramePoint {
+                    frame: 200,
+                    gain_db: None,
+                },
+                VolumeFramePoint {
+                    frame: 300,
+                    gain_db: Some(0.0),
+                },
+                VolumeFramePoint {
+                    frame: 400,
+                    gain_db: Some(-60.0),
+                },
+                VolumeFramePoint {
+                    frame: 500,
+                    gain_db: Some(-60.0),
+                },
+            ],
+        };
+        for frame in 100..=200 {
+            assert_eq!(automation.db_at_frame(frame), None, "frame {frame}");
+            assert_eq!(automation.gain_at_frame(frame), 0.0);
+            assert_eq!(automation.trim_at_frame(frame), 0.0);
+        }
+        assert_eq!(automation.db_at_frame(50), Some(-30.0));
+        assert_eq!(automation.db_at_frame(250), Some(-30.0));
+        assert_eq!(automation.gain_at_frame(450), 0.001);
+        for i in 0..100 {
+            let down = automation.gain_at_frame(i);
+            assert!(down > automation.gain_at_frame(i + 1));
+            assert!((down - automation.gain_at_frame(300 - i)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn negative_infinity_volume_node_is_exact_silence() {
         let automation = VolumeAutomation {
             points: vec![
@@ -5108,10 +5492,8 @@ mod tests {
         assert_eq!(automation.gain_at_frame(200), 0.0);
     }
 
-    #[test]
-    fn timeline_seek_resets_streaming_readers_without_prior_decoding() {
-        let clip = placed_clip(0, 44_100);
-        let mut source = TimelineMixSource::new(
+    fn single_clip_source(clip: PlacedClip) -> TimelineMixSource {
+        TimelineMixSource::new(
             vec![clip],
             44_100,
             0b111,
@@ -5130,7 +5512,39 @@ mod tests {
                 bitcrush: std::array::from_fn(|_| SendAutomation::default()),
                 delay: std::array::from_fn(|_| SendAutomation::default()),
             },
-        );
+        )
+    }
+
+    #[test]
+    fn a_failed_lazy_open_is_silent_live_but_reported_to_the_bounce() {
+        let mut clip = placed_clip(0, 32);
+        clip.file_path = "missing-mixcanvas-bounce-source.wav".into();
+        let mut source = single_clip_source(clip);
+        source.check_read_errors().unwrap();
+        assert!(source.by_ref().take(128).all(|sample| sample == 0.0));
+        let error = source.check_read_errors().unwrap_err();
+        assert!(error.contains("missing-mixcanvas-bounce-source.wav"));
+    }
+
+    #[test]
+    fn interpolation_past_the_last_sample_is_not_a_read_error() {
+        let mut clip = placed_clip(0, 11_025);
+        clip.file_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/audio/pcm24-stereo.wav"
+        )
+        .into();
+        let mut source = single_clip_source(clip);
+        source.by_ref().take(11_025 * 2 - 1).for_each(drop);
+        assert!(source.clips[0].reader.as_ref().unwrap().exhausted);
+        assert!(source.next().is_some());
+        assert!(source.clips[0].reader.is_none());
+        source.check_read_errors().unwrap();
+    }
+
+    #[test]
+    fn timeline_seek_resets_streaming_readers_without_prior_decoding() {
+        let mut source = single_clip_source(placed_clip(0, 44_100));
         source
             .try_seek(Duration::from_millis(500))
             .expect("timeline seek should succeed");
@@ -5162,11 +5576,14 @@ mod tests {
             },
         );
         let mut engine = TimelinePlaybackEngine {
+            playback_errors: None,
+            reader_worker: None,
+            reader_disposal: None,
             output: None,
             player: None,
             tails: None,
             cached: Some(CachedTimeline {
-                signature: 1,
+                signature: Default::default(),
                 tempo_signature: tempo_map.signature(),
                 end_beat: 16.0,
                 duration: Duration::from_secs(8),
@@ -5206,6 +5623,7 @@ mod tests {
                 duration_beats: 16.0,
                 trim_start_beats: 0.0,
                 trim_end_beats: 0.0,
+                printed_stereo: false,
                 is_sidechain_key: false,
                 ducks_under_key: false,
                 eq_settings: None,
@@ -5267,6 +5685,7 @@ mod tests {
                 duration_beats: 0.4,
                 trim_start_beats: 0.0,
                 trim_end_beats: 0.0,
+                printed_stereo: false,
                 is_sidechain_key: false,
                 ducks_under_key: false,
                 eq_settings: None,
@@ -5360,6 +5779,7 @@ mod tests {
                 duration_beats: 16.0,
                 trim_start_beats: 0.0,
                 trim_end_beats: 0.0,
+                printed_stereo: false,
                 is_sidechain_key: false,
                 ducks_under_key: false,
                 eq_settings: None,

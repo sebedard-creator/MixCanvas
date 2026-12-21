@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
 import { invoke } from "@tauri-apps/api/core";
 
 import { formatDuration } from "../lib/formatDuration";
+import { BeatgridRequests, type GridOperation } from "../lib/beatgridRequests";
 import { libraryDisplayName } from "../lib/libraryDisplayName";
 import {
   MINIMUM_DOWNBEAT_TAPS,
@@ -60,8 +61,10 @@ export function BeatgridEditor({
   const [bpmInput, setBpmInput] = useState(String(track.bpm ?? 120));
   const [firstBeatInput, setFirstBeatInput] = useState(((track.firstBeatMs ?? 0) / 1_000).toFixed(3));
   const [taps, setTaps] = useState<number[]>([]);
-  const [capturingTap, setCapturingTap] = useState(false);
-  const [snapping, setSnapping] = useState(false);
+  const [pending, setPending] = useState<GridOperation | null>(null);
+  const [requests] = useState(() => new BeatgridRequests<GridOperation>(setPending));
+  const capturingTap = pending === "tap";
+  const snapping = pending === "snap";
   const [snapNote, setSnapNote] = useState<string | null>(null);
   const [tapAccuracyMs, setTapAccuracyMs] = useState<number | null>(null);
 
@@ -76,13 +79,22 @@ export function BeatgridEditor({
    * tapées comme si de rien n'était. La correction, elle, bascule toujours de
    * vrai à faux : c'est le seul signal qui ne peut pas manquer.
    */
-  useEffect(() => {
+  useLayoutEffect(() => {
     setBpmInput(String(track.bpm ?? 120));
     setFirstBeatInput(((track.firstBeatMs ?? 0) / 1_000).toFixed(3));
     setTaps([]);
     setSnapNote(null);
     setTapAccuracyMs(null);
-  }, [track.id, track.bpm, track.firstBeatMs, track.isCorrected]);
+    return () => requests.cancel();
+  }, [requests, track.id, track.filePath, track.bpm, track.firstBeatMs, track.isCorrected]);
+
+  // Manual changes and Clear take precedence even before the first tap returns.
+  const resetSeries = () => {
+    requests.cancel();
+    setTaps([]);
+    setSnapNote(null);
+    setTapAccuracyMs(null);
+  };
 
   /**
    * Les valeurs que l'analyse a trouvées, s'il y en a.
@@ -103,10 +115,9 @@ export function BeatgridEditor({
 
   const restoreAutomatic = () => {
     if (analysedBpm === null || analysedFirstBeatMs === null) return;
+    resetSeries();
     setBpmInput(String(analysedBpm));
     setFirstBeatInput((analysedFirstBeatMs / 1_000).toFixed(3));
-    setTaps([]);
-    setTapAccuracyMs(null);
     setSnapNote("Back to the analysed grid — Save to keep it.");
   };
 
@@ -132,48 +143,52 @@ export function BeatgridEditor({
    * Preview engine's source clock, not the browser event clock or the polling
    * display, so UI refresh cadence cannot quantise the manual grid.
    */
-  const tapDownbeat = async () => {
-    if (!previewMatches || !isPreviewPlaying || busy || capturingTap) return;
-    setCapturingTap(true);
-    try {
-      const snapshot = await invoke<PreviewTapSnapshot>("preview_snapshot");
-      if (snapshot.filePath !== track.filePath || snapshot.status !== "playing") {
-        setTapAccuracyMs(null);
-        setSnapNote("Start this track's Preview before tapping consecutive bar ones.");
-        return;
-      }
-
-      const next = appendDownbeatTap(taps, snapshot.positionMs);
-      const estimate = estimateGridFromDownbeatTaps(next);
-      setTaps(next);
+  const applyTap = (snapshot: PreviewTapSnapshot) => {
+    if (snapshot.filePath !== track.filePath || snapshot.status !== "playing") {
       setTapAccuracyMs(null);
+      setSnapNote("Start this track's Preview before tapping consecutive bar ones.");
+      return;
+    }
 
-      if (next.length === 1) {
-        setFirstBeatInput((snapshot.positionMs / 1_000).toFixed(3));
-        setSnapNote(`First 1 captured at ${(snapshot.positionMs / 1_000).toFixed(3)} s. Tap the next bar's 1.`);
-      } else if (estimate) {
-        setBpmInput(String(estimate.bpm));
-        setFirstBeatInput((estimate.firstBeatMs / 1_000).toFixed(3));
-        const recommendation =
-          next.length < RECOMMENDED_DOWNBEAT_TAPS
-            ? `Continue to ${RECOMMENDED_DOWNBEAT_TAPS} bars for greater accuracy.`
-            : "The manual grid is ready to refine or save.";
-        setTapAccuracyMs(estimate.rmsErrorMs);
-        setSnapNote(recommendation);
-      } else if (next.length < MINIMUM_DOWNBEAT_TAPS) {
-        setSnapNote(
-          `${next.length}/${MINIMUM_DOWNBEAT_TAPS} bar ones captured. Keep tapping the 1 of every consecutive measure.`,
-        );
-      } else {
-        setSnapNote("Those taps are not consecutive measures. Clear the series and tap every bar's 1 without skipping one.");
-      }
-    } catch (error) {
-      setTapAccuracyMs(null);
-      setSnapNote(error instanceof Error ? error.message : String(error));
-    } finally {
-      setCapturingTap(false);
+    const next = appendDownbeatTap(taps, snapshot.positionMs);
+    const estimate = estimateGridFromDownbeatTaps(next);
+    setTaps(next);
+    setTapAccuracyMs(null);
+
+    if (next.length === 1) {
+      setFirstBeatInput((snapshot.positionMs / 1_000).toFixed(3));
+      setSnapNote(`First 1 captured at ${(snapshot.positionMs / 1_000).toFixed(3)} s. Tap the next bar's 1.`);
+    } else if (estimate) {
+      setBpmInput(String(estimate.bpm));
+      setFirstBeatInput((estimate.firstBeatMs / 1_000).toFixed(3));
+      const recommendation =
+        next.length < RECOMMENDED_DOWNBEAT_TAPS
+          ? `Continue to ${RECOMMENDED_DOWNBEAT_TAPS} bars for greater accuracy.`
+          : "The manual grid is ready to refine or save.";
+      setTapAccuracyMs(estimate.rmsErrorMs);
+      setSnapNote(recommendation);
+    } else if (next.length < MINIMUM_DOWNBEAT_TAPS) {
+      setSnapNote(
+        `${next.length}/${MINIMUM_DOWNBEAT_TAPS} bar ones captured. Keep tapping the 1 of every consecutive measure.`,
+      );
+    } else {
+      setSnapNote("Those taps are not consecutive measures. Clear the series and tap every bar's 1 without skipping one.");
     }
   };
+
+  const reportError = (error: unknown) => {
+    setTapAccuracyMs(null);
+    setSnapNote(error instanceof Error ? error.message : String(error));
+  };
+
+  const tapDownbeat = () => {
+    if (!previewMatches || !isPreviewPlaying || busy || capturingTap) return;
+    void requests.run(track, "tap", () => invoke<PreviewTapSnapshot>("preview_snapshot"), applyTap, reportError);
+  };
+
+  // Save and Reanalyze must wait. Clear or a new manual value supersedes
+  // the current request instead of waiting for it to write into the fields.
+  const waitForGrid = busy || pending !== null;
 
   /**
    * Le tap donne la période approximative et la position capturée donne
@@ -181,43 +196,26 @@ export function BeatgridEditor({
    * position est déplacée sur son beat le plus proche sans jamais être
    * remplacée par le downbeat automatique.
    */
-  /**
-   * Vrai tant que quelque chose écrit dans les deux champs sous nos yeux.
-   *
-   * L'affinage les **possède** le temps qu'il tourne : il les réécrira en
-   * rendant. Tout ce qui les change ou les enregistre entre-temps se ferait
-   * donc effacer sans rien dire — `Save` enregistrait les valeurs d'avant le
-   * calcul, et `Restore Automatic` remettait la grille analysée pour la voir
-   * disparaître une seconde plus tard. Le même défaut à trois boutons, donc
-   * une seule règle plutôt que trois gardes recopiées.
-   *
-   * Les touches de tap et `Clear`, elles, écrivent ailleurs — dans la série de
-   * frappes, pas dans les champs — et restent disponibles.
-   */
-  const fieldsAreOwned = busy || snapping;
-
-  const snapToKicks = async () => {
-    const tapped = parseNumber(bpmInput);
-    if (!Number.isFinite(tapped) || tapped <= 0 || !isValid || snapping) return;
-    setSnapping(true);
+  const snapToKicks = () => {
+    if (waitForGrid || !isValid || !tapEstimate) return;
     setTapAccuracyMs(null);
     setSnapNote(null);
-    try {
-      const refined = await invoke<{ bpm: number; firstBeatMs: number; confidence: number }>(
-        "refine_tapped_tempo",
-        { id: track.id, tappedBpm: tapped, anchorMs: firstBeatMs },
-      );
-      const drift = refined.bpm - tapped;
-      setBpmInput(String(Math.round(refined.bpm * 1000) / 1000));
-      setFirstBeatInput((refined.firstBeatMs / 1_000).toFixed(3));
-      setSnapNote(
-        `Snapped to ${refined.bpm.toFixed(3)} BPM (${drift >= 0 ? "+" : ""}${drift.toFixed(3)} from the Tap 1 fit). Your chosen downbeat is now exactly on the nearest beat at ${(refined.firstBeatMs / 1000).toFixed(3)} s.`,
-      );
-    } catch (error) {
-      setSnapNote(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSnapping(false);
-    }
+    void requests.run(
+      track,
+      "snap",
+      ({ id }) => invoke<{ bpm: number; firstBeatMs: number }>("refine_tapped_tempo", {
+        id, tappedBpm: bpm, anchorMs: firstBeatMs,
+      }),
+      (refined) => {
+        const drift = refined.bpm - bpm;
+        setBpmInput(String(Math.round(refined.bpm * 1000) / 1000));
+        setFirstBeatInput((refined.firstBeatMs / 1_000).toFixed(3));
+        setSnapNote(
+          `Snapped to ${refined.bpm.toFixed(3)} BPM (${drift >= 0 ? "+" : ""}${drift.toFixed(3)} from the Tap 1 fit). Your chosen downbeat is now exactly on the nearest beat at ${(refined.firstBeatMs / 1000).toFixed(3)} s.`,
+        );
+      },
+      reportError,
+    );
   };
 
   return (
@@ -315,11 +313,10 @@ export function BeatgridEditor({
               max="300"
               step="0.001"
               value={bpmInput}
+              disabled={busy}
               onChange={(event) => {
+                resetSeries();
                 setBpmInput(event.currentTarget.value);
-                setTaps([]);
-                setSnapNote(null);
-                setTapAccuracyMs(null);
               }}
               /* Pas d'incrément au clavier non plus : les flèches sont
                  retirées du champ, et les laisser répondre en cachette ferait
@@ -334,7 +331,7 @@ export function BeatgridEditor({
               <button
                 className="tap-tempo-button"
                 type="button"
-                onClick={() => void tapDownbeat()}
+                onClick={tapDownbeat}
                 disabled={busy || capturingTap || !previewMatches || !isPreviewPlaying}
                 title="Tap the first beat of each consecutive measure while Preview is playing"
               >
@@ -344,11 +341,9 @@ export function BeatgridEditor({
               <button
                 className="downbeat-tap-reset"
                 type="button"
-                disabled={taps.length === 0}
+                disabled={busy || (taps.length === 0 && !capturingTap)}
                 onClick={() => {
-                  setTaps([]);
-                  setSnapNote(null);
-                  setTapAccuracyMs(null);
+                  resetSeries();
                   setBpmInput(String(track.bpm ?? 120));
                   setFirstBeatInput(((track.firstBeatMs ?? 0) / 1_000).toFixed(3));
                 }}
@@ -360,8 +355,8 @@ export function BeatgridEditor({
               <button
                 className="snap-kicks-button"
                 type="button"
-                onClick={() => void snapToKicks()}
-                disabled={busy || snapping || !isValid || tapEstimate === null}
+                onClick={snapToKicks}
+                disabled={waitForGrid || !isValid || tapEstimate === null}
                 title="Refine the Tap 1 grid against the track's detected beats"
               >
                 {snapping ? "Snapping…" : "Snap to beat"}
@@ -391,9 +386,16 @@ export function BeatgridEditor({
               eight or more improve long-range accuracy.
             </p>
           )}
+          {track.analysisError && (
+            <p role="status">Last analysis failed: {track.analysisError}</p>
+          )}
           <p>
-            Automatic analysis: {track.analyzedBpm?.toFixed(2) ?? "—"} BPM
-            {track.bpmConfidence !== null ? ` · confidence ${Math.round(track.bpmConfidence * 100)}%` : ""}
+            Local analysis: {track.analyzedBpm?.toFixed(3) ?? "—"} BPM
+            {analysedFirstBeatMs !== null ? ` · downbeat ${(analysedFirstBeatMs / 1_000).toFixed(3)} s` : ""}
+            {analysedBpm !== null && analysedFirstBeatMs !== null &&
+              (track.bpm !== analysedBpm || track.firstBeatMs !== analysedFirstBeatMs)
+              ? " · Restore Automatic, then Save to use it."
+              : track.bpmConfidence !== null ? ` · confidence ${Math.round(track.bpmConfidence * 100)}%` : ""}
           </p>
         </div>
 
@@ -410,11 +412,10 @@ export function BeatgridEditor({
                 max={track.durationMs / 1_000}
                 step="0.001"
                 value={firstBeatInput}
+                disabled={busy}
                 onChange={(event) => {
+                  resetSeries();
                   setFirstBeatInput(event.currentTarget.value);
-                  setTaps([]);
-                  setSnapNote(null);
-                  setTapAccuracyMs(null);
                 }}
               />
               <span>seconds</span>
@@ -424,10 +425,8 @@ export function BeatgridEditor({
               type="button"
               disabled={!previewMatches || busy}
               onClick={() => {
+                resetSeries();
                 setFirstBeatInput((previewPositionMs / 1_000).toFixed(3));
-                setTaps([]);
-                setSnapNote(null);
-                setTapAccuracyMs(null);
               }}
             >
               Set to {formatDuration(previewPositionMs)}
@@ -442,14 +441,14 @@ export function BeatgridEditor({
 
       <div className="beatgrid-editor-footer">
         <div>
-          <button className="text-button" type="button" onClick={onReanalyze} disabled={fieldsAreOwned || track.isMissing}>
+          <button className="text-button" type="button" onClick={onReanalyze} disabled={waitForGrid || track.isMissing}>
             Reanalyze
           </button>
           <button
             className="text-button"
             type="button"
             onClick={restoreAutomatic}
-            disabled={fieldsAreOwned || !canRestore}
+            disabled={busy || !canRestore}
             title="Put the analysed tempo and downbeat back in the fields — Save to keep them"
           >
             Restore Automatic
@@ -458,7 +457,7 @@ export function BeatgridEditor({
         <button
           className="primary-button"
           type="button"
-          disabled={fieldsAreOwned || !isValid}
+          disabled={waitForGrid || !isValid}
           onClick={() => onSave(bpm, firstBeatMs)}
         >
           {busy ? "Saving…" : "Save"}

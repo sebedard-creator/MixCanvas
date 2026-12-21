@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { LibraryTrack } from "../library/types";
+import { track } from "./libraryTrack.fixture";
 import {
   DEFAULT_LIBRARY_SORT,
   parseLibrarySort,
@@ -9,31 +9,6 @@ import {
   type LibrarySort,
 } from "./librarySort";
 
-function track(id: number, overrides: Partial<LibraryTrack> = {}): LibraryTrack {
-  return {
-    id,
-    filePath: `${id}.mp3`,
-    fileName: `${id}.mp3`,
-    artist: null,
-    title: null,
-    durationMs: 0,
-    sampleRate: 44_100,
-    channels: 2,
-    bpm: null,
-    analyzedBpm: null,
-    bpmConfidence: null,
-    firstBeatMs: null,
-    analyzedFirstBeatMs: null,
-    beatCount: 0,
-    isCorrected: false,
-    analysisStatus: "analyzed",
-    analysisError: null,
-    analysisVersion: 1,
-    isMissing: false,
-    tempoMatchingEnabled: true,
-    ...overrides,
-  };
-}
 
 describe("sortLibraryTracks", () => {
   const ascending: LibrarySort = { key: "artist", direction: "ascending" };

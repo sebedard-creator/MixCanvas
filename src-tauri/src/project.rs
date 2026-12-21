@@ -2,8 +2,8 @@
 //!
 //! La base SQLite reste l'état de travail vivant : elle enregistre chaque
 //! édition au fil de l'eau, et c'est elle que l'application rouvre au
-//! démarrage. Un fichier de projet en est un instantané transportable, que
-//! l'on peut déplacer d'une machine à l'autre.
+//! démarrage. SAVE écrit un instantané par référence. PACK emporte également
+//! les sons dans un dossier que l'on peut déplacer d'une machine à l'autre.
 //!
 //! Le fichier porte tout ce qui décrit une session : les morceaux référencés
 //! avec leurs corrections manuelles, leurs formes d'onde, et l'intégralité du
@@ -12,6 +12,9 @@
 //! base qui les a émis, et un projet doit s'ouvrir sur une machine qui n'a
 //! jamais vu ces morceaux.
 
+pub(crate) mod portable;
+
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -29,12 +32,19 @@ const PROJECT_FORMAT: &str = "mixcanvas-project";
 /// Version du format. À incrémenter dès qu'un fichier écrit aujourd'hui ne
 /// pourrait plus être relu tel quel, jamais pour un simple ajout de champ.
 const PROJECT_VERSION: u32 = 3;
+const PACKED_VERSION: u32 = 4;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectFile {
     format: String,
     version: u32,
+    /// Un identifiant, jamais un chemin fourni par le JSON. Les anciens
+    /// fichiers conservent les chemins explicites de leurs stems et BAKE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) media_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_sha256: Option<BTreeMap<String, String>>,
     project_bpm: f64,
     limiter_enabled: bool,
     compressor_enabled: bool,
@@ -184,11 +194,11 @@ fn full_stem() -> String {
 
 /// Une voix séparée, telle que le projet la retient.
 ///
-/// Le **chemin** voyage, pas le son. Un WAV de séparation pèse trente-cinq
+/// Avec SAVE le **chemin** voyage, pas le son. Un WAV de séparation pèse trente-cinq
 /// mégaoctets; deux par clip, sur vingt clips, feraient un projet d'un
 /// gigaoctet et demi qu'on n'enverrait à personne. Un fichier absent au
-/// rechargement n'est pas une erreur : le clip retombe sur sa source, ce qui
-/// s'entend et se répare d'un clic.
+/// rechargement de ces projets peut faire retomber le clip sur sa source.
+/// PACK inclut le WAV et refuse le chargement s'il manque.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectClipStem {
@@ -312,7 +322,7 @@ pub fn collect(connection: &Connection) -> Result<ProjectFile, String> {
             "SELECT id, file_path, file_name, artist, title, duration_ms, sample_rate,
                     channels, bpm, bpm_confidence, first_beat_ms, beat_count,
                     analysis_status, analysis_version, manual_bpm, manual_first_beat_ms, tempo_matching_enabled
-             FROM library_tracks
+             FROM session_tracks
              ORDER BY id",
         )
         .map_err(database_read_error)?;
@@ -499,6 +509,8 @@ pub fn collect(connection: &Connection) -> Result<ProjectFile, String> {
 
     Ok(ProjectFile {
         format: PROJECT_FORMAT.to_owned(),
+        media_id: None,
+        media_sha256: None,
         version: if tracks.iter().any(|track| !track.tempo_matching_enabled) {
             PROJECT_VERSION
         } else {
@@ -594,6 +606,25 @@ fn read_waveform(
         .map_err(database_read_error)
 }
 
+/// Inclure les morceaux ajoutés depuis l'ouverture. Appelé dans la transaction
+/// de Save/Save As : si la publication échoue, la session reste inchangée.
+pub(crate) fn pin_new_grids(tx: &Connection) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO project_grids
+         (track_id, duration_ms, bpm, first_beat_ms, beat_count,
+          bpm_confidence, analysis_status, analysis_version)
+         SELECT id, duration_ms, bpm, first_beat_ms, beat_count,
+                bpm_confidence, analysis_status, analysis_version
+         FROM library_tracks t
+         WHERE COALESCE(manual_bpm, bpm) IS NOT NULL
+         AND COALESCE(manual_first_beat_ms, first_beat_ms) IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM project_grids g WHERE g.track_id=t.id)",
+        [],
+    )
+    .map_err(database_write_error)?;
+    Ok(())
+}
+
 /// Écrit le projet, sans jamais laisser la destination à moitié écrite.
 ///
 /// `fs::write` tronque le fichier puis le remplit. Entre les deux, il ne reste
@@ -622,10 +653,15 @@ fn read_waveform(
 ///
 /// Ce n'est pas une garantie contre toutes les pannes de stockage : c'est la
 /// garantie qu'un échec laisse l'ancien fichier en place.
-pub fn write_to(connection: &Connection, path: &Path) -> Result<(), String> {
+pub fn write_to(
+    connection: &Connection,
+    path: &Path,
+    media_id: Option<uuid::Uuid>,
+) -> Result<(), String> {
     use std::io::Write;
 
-    let project = collect(connection)?;
+    let mut project = collect(connection)?;
+    project.media_id = media_id;
     let text = serde_json::to_string_pretty(&project)
         .map_err(|error| format!("This project could not be written: {error}"))?;
 
@@ -678,6 +714,13 @@ fn writing_path(destination: &Path) -> Result<std::path::PathBuf, String> {
 }
 
 pub fn read_from(path: &Path) -> Result<ProjectFile, String> {
+    read_with_audio_folder(path, None)
+}
+
+pub(crate) fn read_with_audio_folder(
+    path: &Path,
+    audio: Option<&Path>,
+) -> Result<ProjectFile, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("This project could not be opened: {error}"))?;
     let project: ProjectFile = serde_json::from_str(&text)
@@ -685,10 +728,26 @@ pub fn read_from(path: &Path) -> Result<ProjectFile, String> {
     if project.format != PROJECT_FORMAT {
         return Err("This file is not a MixCanvas project.".to_owned());
     }
-    if project.version > PROJECT_VERSION {
+    if project.version > PACKED_VERSION {
         return Err("This project was saved by a newer version of MixCanvas.".to_owned());
     }
+    if project.version == PACKED_VERSION {
+        return portable::resolve(project, path, audio);
+    }
+    if project.media_sha256.is_some() || audio.is_some() {
+        return Err("Only packed projects can be relinked to an Audio folder.".to_owned());
+    }
     Ok(project)
+}
+
+impl ProjectFile {
+    pub(crate) fn media_location(&self, path: &Path) -> crate::media::MediaProject {
+        if self.version == PACKED_VERSION {
+            crate::media::MediaProject::draft()
+        } else {
+            crate::media::MediaProject::opened(path, self.media_id)
+        }
+    }
 }
 
 /// Remplace la session courante par celle du fichier.
@@ -702,12 +761,35 @@ pub fn read_from(path: &Path) -> Result<ProjectFile, String> {
 /// Ne rien retirer serait sans danger mais faux : c'est ce que faisait la
 /// première version, et la bibliothèque accumulait les morceaux de toutes les
 /// sessions ouvertes.
-pub fn apply(connection: &mut Connection, project: &ProjectFile) -> Result<(), String> {
+pub fn apply(
+    connection: &mut Connection,
+    project: &ProjectFile,
+) -> Result<crate::timeline::TimelineSnapshot, String> {
     let transaction = connection.transaction().map_err(database_write_error)?;
+    crate::jobs::cancel_all(&transaction)?;
+    transaction
+        .execute("DELETE FROM project_grids", [])
+        .map_err(database_write_error)?;
+
+    // Des copies différentes peuvent se succéder au même emplacement.
+    // Audio/000001.wav n'identifie pas une chanson entre deux PACK :
+    // reconstruire ses métadonnées et ses caches dans la même transaction.
+    if project.version == PACKED_VERSION {
+        transaction
+            .execute("DELETE FROM library_tracks", [])
+            .map_err(database_write_error)?;
+    }
 
     let mut track_ids = Vec::with_capacity(project.tracks.len());
     for track in &project.tracks {
         let key = normalize_path_key(Path::new(&track.file_path));
+        // Un projet ancien peut avoir été enregistré pendant une analyse.
+        // Le travailleur d'alors ne reprendra pas avec cette session.
+        let status = match track.analysis_status.as_str() {
+            "analyzing" if track.bpm.is_some() && track.first_beat_ms.is_some() => "analyzed",
+            "analyzing" => "not_analyzed",
+            other => other,
+        };
         let existing: Option<i64> = transaction
             .query_row(
                 "SELECT id FROM library_tracks WHERE path_key = ?1",
@@ -754,13 +836,13 @@ pub fn apply(connection: &mut Connection, project: &ProjectFile) -> Result<(), S
                             track.sample_rate,
                             track.channels,
                             track.bpm,
-                            track.analysis_status,
+                            status,
                             track.bpm_confidence,
                             track.first_beat_ms,
-                            track.beat_count,
+                            track.beat_count.unwrap_or_default(),
                             track.manual_bpm,
                             track.manual_first_beat_ms,
-                            track.analysis_version,
+                            track.analysis_version.unwrap_or_default(),
                             track.artist,
                             track.title,
                             track.tempo_matching_enabled,
@@ -771,6 +853,30 @@ pub fn apply(connection: &mut Connection, project: &ProjectFile) -> Result<(), S
             }
         };
 
+        // Figer aussi l'analyse sous une correction manuelle. Un ancien
+        // morceau sans grille reste analysable normalement.
+        if track.manual_bpm.or(track.bpm).is_some()
+            && track.manual_first_beat_ms.or(track.first_beat_ms).is_some()
+        {
+            transaction
+                .execute(
+                    "INSERT INTO project_grids
+                 (track_id, duration_ms, bpm, first_beat_ms, beat_count,
+                  bpm_confidence, analysis_status, analysis_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        id,
+                        track.duration_ms,
+                        track.bpm,
+                        track.first_beat_ms,
+                        track.beat_count.unwrap_or_default(),
+                        track.bpm_confidence,
+                        status,
+                        track.analysis_version.unwrap_or_default()
+                    ],
+                )
+                .map_err(database_write_error)?;
+        }
         if let Some(waveform) = &track.waveform {
             store_waveform(&transaction, id, waveform)?;
         }
@@ -846,6 +952,24 @@ pub fn apply(connection: &mut Connection, project: &ProjectFile) -> Result<(), S
             .get(clip.track_index)
             .copied()
             .ok_or_else(|| "This project refers to a track it does not contain.".to_owned())?;
+        let track = &project.tracks[clip.track_index];
+        if let Some(bpm) = track.manual_bpm.or(track.bpm) {
+            crate::timeline::validate_bpm(bpm)
+                .map_err(|_| format!("Invalid saved BPM for {}.", track.file_name))?;
+        }
+        if track
+            .manual_first_beat_ms
+            .or(track.first_beat_ms)
+            .is_some_and(|ms| !(0..=track.duration_ms).contains(&ms))
+        {
+            return Err(format!(
+                "The saved downbeat is outside {}.",
+                track.file_name
+            ));
+        }
+        if let Some(target) = clip.tempo_target_bpm {
+            crate::timeline::validate_bpm(target)?;
+        }
         transaction
             .execute(
                 "INSERT INTO timeline_clips
@@ -973,7 +1097,21 @@ pub fn apply(connection: &mut Connection, project: &ProjectFile) -> Result<(), S
         }
     }
 
-    transaction.commit().map_err(database_write_error)
+    crate::media_history::clear(&transaction)?;
+    let snapshot = crate::timeline::validate_clip_layout(&transaction)
+        .map_err(|e| format!("Cannot open this project's clip layout: {e}"))?;
+    if let Some(clip) = snapshot
+        .clips
+        .iter()
+        .find(|clip| !clip.needs_analysis && clip.duration_beats <= 0.0)
+    {
+        return Err(format!(
+            "The saved trims leave no audio in {}.",
+            clip.file_name
+        ));
+    }
+    transaction.commit().map_err(database_write_error)?;
+    Ok(snapshot)
 }
 
 /// Les points d'une table d'effet, dans l'ordre où ils se jouent.
@@ -1070,6 +1208,273 @@ mod tests {
                 let _ = std::fs::remove_file(candidate);
             }
         }
+    }
+
+    fn grid_fixture() -> (LibraryStore, ProjectFile) {
+        let mut store = LibraryStore::open(Path::new(":memory:")).unwrap();
+        let db = &mut store.connection;
+        db.execute(
+            "INSERT INTO library_tracks
+             (file_path, path_key, file_name, duration_ms, sample_rate, channels,
+              bpm, first_beat_ms, beat_count, analysis_status, analysis_version)
+             VALUES ('mix.wav','mix.wav','mix.wav',60000,44100,2,120,250,120,'analyzed',1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO timeline_clips
+            (library_track_id, lane, anchor_beat, tempo_anchor_beat) VALUES (1,0,8,8)",
+            [],
+        )
+        .unwrap();
+        let file =
+            serde_json::from_str(&serde_json::to_string(&collect(db).unwrap()).unwrap()).unwrap();
+        db.execute(
+            "UPDATE library_tracks SET bpm=121, first_beat_ms=400, duration_ms=61000,
+                    beat_count=123, analysis_version=3",
+            [],
+        )
+        .unwrap();
+        (store, file)
+    }
+
+    #[test]
+    fn project_grid_is_the_same_in_a_fresh_and_an_already_analyzed_library() {
+        let (mut local, file) = grid_fixture();
+        let mut fresh = LibraryStore::open(Path::new(":memory:")).unwrap();
+        for store in [&mut fresh, &mut local] {
+            let db = &mut store.connection;
+            apply(db, &file).unwrap();
+            let mix = crate::timeline::snapshot(db).unwrap();
+            let clip = &mix.clips[0];
+            assert_eq!(clip.bpm, Some(120.0));
+            assert_eq!(clip.first_beat_ms, Some(250));
+            assert_eq!(clip.duration_beats, 120.0);
+            assert_eq!(clip.visual_start_beat, 7.5);
+            let again = collect(db).unwrap();
+            assert_eq!(again.tracks[0].bpm, Some(120.0));
+            assert_eq!(again.tracks[0].analysis_version, Some(1));
+            assert_eq!(again.tracks[0].manual_bpm, None);
+            assert_eq!(again.tracks[0].duration_ms, 60000);
+        }
+    }
+
+    #[test]
+    fn project_grid_overlap_rolls_back_the_previous_session() {
+        let (mut store, mut file) = grid_fixture();
+        let duplicate =
+            serde_json::from_str(&serde_json::to_string(&file.clips[0]).unwrap()).unwrap();
+        file.clips.push(duplicate);
+        let db = &mut store.connection;
+        let before = serde_json::to_string(&collect(db).unwrap()).unwrap();
+        let result = apply(db, &file);
+        assert!(result.is_err(), "overlap accepted");
+        assert_eq!(
+            serde_json::to_string(&collect(db).unwrap()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn project_grid_manual_restore_and_local_analysis_are_independent() {
+        let (mut store, mut file) = grid_fixture();
+        file.tracks[0].manual_bpm = Some(118.125);
+        file.tracks[0].manual_first_beat_ms = Some(520);
+        apply(&mut store.connection, &file).unwrap();
+        let track = serde_json::to_value(store.track(1).unwrap().unwrap()).unwrap();
+        assert_eq!(track["bpm"], 118.125);
+        assert_eq!(track["firstBeatMs"], 520);
+        assert_eq!(track["analyzedBpm"], 121.0);
+        assert_eq!(track["analyzedFirstBeatMs"], 400);
+        assert_eq!(track["durationMs"], 60000);
+        assert_eq!(track["isCorrected"], true);
+        let next = collect(&store.connection).unwrap();
+        assert_eq!(next.tracks[0].bpm, Some(120.0));
+        assert_eq!(next.tracks[0].manual_bpm, Some(118.125));
+        store.update_beatgrid_correction(1, 121.0, 400).unwrap();
+        let adopted = collect(&store.connection).unwrap();
+        assert_eq!(adopted.tracks[0].bpm, Some(121.0));
+        assert_eq!(adopted.tracks[0].manual_bpm, None);
+        assert_eq!(adopted.tracks[0].first_beat_ms, Some(400));
+        assert_eq!(adopted.tracks[0].duration_ms, 60000);
+        apply(&mut store.connection, &file).unwrap();
+        assert_eq!(
+            crate::timeline::snapshot(&store.connection).unwrap().clips[0].bpm,
+            Some(118.125)
+        );
+        apply(&mut store.connection, &adopted).unwrap();
+        assert_eq!(
+            crate::timeline::snapshot(&store.connection).unwrap().clips[0].bpm,
+            Some(121.0)
+        );
+    }
+
+    #[test]
+    fn project_grid_survives_restart_and_a_local_detector_update() {
+        let (_, file) = grid_fixture();
+        let (mut store, db_path, dummy) = scratch_store("grid-restart");
+        apply(&mut store.connection, &file).unwrap();
+        drop(store);
+        let store = LibraryStore::open(&db_path).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE library_tracks SET bpm=125, first_beat_ms=55, analysis_version=3",
+                [],
+            )
+            .unwrap();
+        let track = serde_json::to_value(store.track(1).unwrap().unwrap()).unwrap();
+        assert_eq!(track["bpm"], 120.0);
+        assert_eq!(track["firstBeatMs"], 250);
+        assert_eq!(track["analyzedBpm"], 125.0);
+        assert_eq!(track["isCorrected"], false);
+        store.update_beatgrid_correction(1, 120.0, 250).unwrap();
+        assert_eq!(
+            collect(&store.connection).unwrap().tracks[0].manual_bpm,
+            None
+        );
+        store.shift_downbeat(1, 1).unwrap();
+        let mix = crate::timeline::snapshot(&store.connection).unwrap();
+        assert_eq!(mix.clips[0].bpm, Some(120.0));
+        assert_eq!(mix.clips[0].first_beat_ms, Some(750));
+        drop(store);
+        scrub(&[db_path, dummy]);
+    }
+
+    #[test]
+    fn project_grid_bounce_keeps_the_same_transients_with_and_without_manual_edits() {
+        use crate::{audio, timeline};
+        let root = std::env::temp_dir().join(format!("mixcanvas-grid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("pulses.wav");
+        let output = root.join("out.wav");
+        let path = root.join("mix.mixcanvas");
+        let mut samples = vec![0.0; 44100];
+        for frame in [4410, 13230, 26460, 39690] {
+            samples[frame..frame + 180].fill(0.5);
+        }
+        audio::stems::write_stereo_wav(&source, &samples, &samples).unwrap();
+        let bounce = |db: &Connection| {
+            let plan = timeline::render_plan(db).unwrap();
+            let (map, end) = timeline::project_timing(db).unwrap();
+            assert_eq!(end, plan.end_beat);
+            assert_eq!(map.points(), plan.tempo_map.points());
+            let summary =
+                audio::bounce_timeline(&plan, &output, audio::BounceFormat::Wav, None, &mut |_| {})
+                    .unwrap();
+            let bytes = std::fs::read(&output).unwrap();
+            assert!(
+                audio::open_audio_decoder(&output)
+                    .unwrap()
+                    .any(|x| x.abs() > 0.05)
+            );
+            (summary.frames, bytes)
+        };
+        for manual in [false, true] {
+            let mut local = LibraryStore::open(Path::new(":memory:")).unwrap();
+            let db = &mut local.connection;
+            db.execute(
+                "INSERT INTO library_tracks (file_path,path_key,file_name,duration_ms,sample_rate,channels,
+                     bpm,first_beat_ms,manual_bpm,manual_first_beat_ms,analysis_status)
+                 VALUES (?1,?2,'pulses.wav',1000,44100,2,120,100,?3,?4,'analyzed')",
+                params![source.to_string_lossy(),normalize_path_key(&source),
+                        manual.then_some(123.5),manual.then_some(160)],
+            ).unwrap();
+            timeline::add_clip(db, 1, Some(4.0), Some(0)).unwrap();
+            let placed = timeline::add_clip(db, 1, Some(8.0), Some(1)).unwrap();
+            let expected =
+                timeline::set_clip_tempo_target(db, placed.clips[1].id, Some(126.5)).unwrap();
+            let (frames, bytes) = bounce(db);
+            write_to(db, &path, None).unwrap();
+            let file = read_from(&path).unwrap();
+            db.execute(
+                "UPDATE library_tracks SET bpm=121,first_beat_ms=300,duration_ms=1200,
+                       manual_bpm=119,manual_first_beat_ms=5",
+                [],
+            )
+            .unwrap();
+            let mut fresh = LibraryStore::open(Path::new(":memory:")).unwrap();
+            for target in [db, &mut fresh.connection] {
+                let restored = apply(target, &file).unwrap();
+                assert_eq!(restored.tempo_points, expected.tempo_points);
+                assert_eq!(restored.clips.len(), expected.clips.len());
+                for (a, b) in restored.clips.iter().zip(&expected.clips) {
+                    assert_eq!(a.visual_start_beat, b.visual_start_beat);
+                    assert_eq!(a.visual_end_beat, b.visual_end_beat);
+                    assert_eq!(a.tempo_target_bpm, b.tempo_target_bpm);
+                    assert_eq!(a.first_beat_ms, b.first_beat_ms);
+                }
+                let (new_frames, new_bytes) = bounce(target);
+                assert_eq!(new_frames, frames);
+                assert!(new_bytes == bytes, "bounce changed (manual={manual})");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_grid_is_pinned_only_after_publication_including_repeat_saves() {
+        let (mut store, _) = grid_fixture();
+        let db = &mut store.connection;
+        let root = std::env::temp_dir().join(format!("mixcanvas-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let draft = crate::media::MediaProject::draft();
+        let path = root.join("mix.mixcanvas");
+        let saved = draft.saved_as(&path);
+        std::fs::create_dir(&path).unwrap();
+        assert!(draft.save(db, &root, &saved).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        db.execute("UPDATE library_tracks SET bpm=122", []).unwrap();
+        draft.save(db, &root, &saved).unwrap();
+        db.execute(
+            "INSERT INTO library_tracks
+            (file_path,path_key,file_name,duration_ms,sample_rate,channels,bpm,first_beat_ms)
+            VALUES ('more.wav','more.wav','more.wav',1000,44100,2,119,250)",
+            [],
+        )
+        .unwrap();
+        saved.save(db, &root, &saved).unwrap();
+        db.execute("UPDATE library_tracks SET bpm=125", []).unwrap();
+        for file in [read_from(&path).unwrap(), collect(db).unwrap()] {
+            assert_eq!(file.tracks[0].bpm, Some(122.0));
+            assert_eq!(file.tracks[1].bpm, Some(119.0));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_grid_rejects_invalid_values_but_leaves_unanalyzed_songs_available() {
+        let (mut store, mut file) = grid_fixture();
+        let db = &mut store.connection;
+        let before = serde_json::to_string(&collect(db).unwrap()).unwrap();
+        file.tracks[0].manual_first_beat_ms = Some(60001);
+        assert!(apply(db, &file).unwrap_err().contains("downbeat"));
+        file.tracks[0].manual_first_beat_ms = None;
+        file.tracks[0].bpm = Some(0.0);
+        assert!(apply(db, &file).unwrap_err().contains("BPM"));
+        assert_eq!(
+            serde_json::to_string(&collect(db).unwrap()).unwrap(),
+            before
+        );
+        file.clips.clear();
+        file.tracks[0].bpm = None;
+        file.tracks[0].first_beat_ms = None;
+        file.tracks[0].analysis_status = "not_analyzed".into();
+        file.tracks[0].analysis_version = None;
+        file.tracks[0].beat_count = None;
+        let mut fresh = LibraryStore::open(Path::new(":memory:")).unwrap();
+        apply(&mut fresh.connection, &file).unwrap();
+        fresh
+            .connection
+            .execute(
+                "UPDATE library_tracks SET bpm=127, first_beat_ms=500, analysis_status='analyzed'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            collect(&fresh.connection).unwrap().tracks[0].bpm,
+            Some(127.0)
+        );
     }
 
     /// Un clip cuit doit traverser un enregistrement sans rien perdre.
@@ -1231,7 +1636,7 @@ mod tests {
         let blocked = store_path.with_extension("blocked.mixcanvas");
         std::fs::create_dir_all(&blocked).expect("the blocking folder should exist");
 
-        let outcome = write_to(&store.connection, &blocked);
+        let outcome = write_to(&store.connection, &blocked, None);
         assert!(outcome.is_err(), "un remplacement impossible doit échouer");
 
         // Rien ne traîne, et surtout : l'autre sauvegarde n'a pas été touchée.
@@ -1309,7 +1714,7 @@ mod tests {
         let project_path = store_path.with_extension("mixcanvas");
         std::fs::write(&project_path, b"ancienne version").expect("an older file should exist");
 
-        write_to(&store.connection, &project_path).expect("the project should be written");
+        write_to(&store.connection, &project_path, None).expect("the project should be written");
 
         let text = std::fs::read_to_string(&project_path).expect("the project should read");
         assert!(
@@ -1809,7 +2214,7 @@ mod tests {
             .unwrap();
         }
         let file_path = origin_path.with_extension("mixcanvas");
-        write_to(&origin.connection, &file_path).unwrap();
+        write_to(&origin.connection, &file_path, None).unwrap();
         let project = read_from(&file_path).unwrap();
         let (mut target, target_path, target_dummy) = scratch_store("audio-formats-restored");
         apply(&mut target.connection, &project).unwrap();

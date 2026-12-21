@@ -10,6 +10,180 @@ wrote it. What changed, and what it means when you sit down to build a mix.
 
 ---
 
+## 1.9.6 — 2026-12-21
+
+[Release notes](release-notes/1.9.6.md) · [Windows download](https://github.com/sebedard-creator/MixCanvas/releases/tag/v1.9.6)
+
+**Before upgrading:** back up **MixCanvas Files** and your projects.
+Version 1.9.6 upgrades the Library to schema 42. Older versions cannot
+open that Library. Regular SAVE keeps formats 2 and 3. PACK uses format 4
+and requires 1.9.6 or later.
+
+### December 21 — Playback, performance, editing and projects
+
+- The stereo meters now show playback levels **after LIMIT**. A new amber
+  **GR** light shows gain reduction. Red **OL** still warns when a peak
+  exceeds the ceiling even after limiting. Playback sound and Bounce Mix
+  processing are unchanged.
+
+- Fixed a tiny rounding difference at an audio sample boundary after
+  splitting a clip. A new four-track reference mix checks stereo WAV
+  output through duplication, splitting, Undo/Redo, SAVE, LOAD and PACK.
+  The timeline and audio engine also share timing checks for tempo
+  ramps, FREE clips and partial loops.
+
+- **PACK** copies the project, entire Library, stems and baked clips into
+  an empty folder. Move the whole folder to another Windows PC and LOAD
+  `Project.mixcanvas`. If the Audio folder is elsewhere, you can locate it
+  and MixCanvas checks each file before changing sessions. Packed copies
+  use format 4 and require 1.9.6 or later. Ordinary SAVE keeps formats
+  2 and 3 and cannot overwrite a packed project.
+
+- Zooming and scrolling through long loops now builds waveforms only for
+  repeats in or near the viewport. Volume and pan Draws reuse their sorted
+  points as the view moves. Waveform detail and audio automation are unchanged.
+
+- Folder imports no longer hold up the transport while scanning files
+  and reading tags. Switching projects discards unfinished imports.
+  Batch analysis reuses the beat detection models between tracks.
+
+- Adjusting Clip EQ no longer sends the entire timeline back to the
+  interface on each save. Live playback still follows your changes,
+  and closing the editor still confirms the final setting.
+
+- Long mixes with many tempo changes use less CPU to track playback and
+  time effects. The playhead and meters can update during playback without
+  waiting for the Library database. Tempo still changes on beat boundaries.
+
+- MixCanvas prepares upcoming clips and loop repeats in the background to
+  reduce playback spikes at transitions. A warning names the file if the
+  player can't open or read it during playback.
+
+- Playback and export now release audio readers as clips and loop repeats
+  finish. Long mixes no longer keep a file open and an audio buffer in
+  memory for every repeat already played.
+
+- Dragging the horizontal navigator now seeks to the position where you
+  release the mouse, even outside the bar. Switching apps mid-drag stops
+  the gesture so moving the mouse on return won't move the playhead.
+
+- In the Beatgrid Editor, a late Tap 1 or Snap result can no longer undo
+  Clear or overwrite a newer manual adjustment. Closing the editor while
+  the preview loads no longer leaves the Library locked.
+
+- In the full-project overview, the playhead now moves across the mix at
+  the actual playback position. Volume and pan Draws at either end stay
+  visible. Zoomed-in playback keeps the playhead centered.
+
+- Fixed a gap that could appear at the right edge of a waveform as the
+  timeline followed playback. Scrolling still redraws waveforms in blocks.
+
+- Closing Clip EQ immediately after dragging a control or typing a gain now
+  saves the last setting. One Undo restores the entire EQ session. If a save
+  fails, retry or discard only the unsaved changes.
+
+- Seeking now follows the automation at the new position without carrying
+  over the previous EQ, filter or Mix FX state. Releasing a pad still lets
+  its effect ring out.
+- Opening another project or clearing the session resets the playhead and
+  discards the previous mix’s cached audio and effects.
+
+- Two consecutive volume nodes at −∞ dB now silence the track between
+  them in playback and bounce, even with Crush active. Splitting a baked
+  clip and unbaking it preserves that silence. Existing fades are unchanged.
+
+- Muting every clip now keeps the playhead moving in silence, including
+  after Undo or Redo. A muted clip with a missing file no longer blocks
+  playback of other clips. Removing the last clip stops playback at zero.
+- If an edit is applied but the updated mix cannot play, playback stops
+  and explains why. The edit stays visible and can still be undone.
+
+- Playback now picks up edits to recorded Reverb, Flange, Crush and Delay
+  passes made while paused, including Undo and Redo. Removing a delay no
+  longer leaves an old echo waiting when you press Play.
+
+- Fixed sidechain routing in playback and bounce. Only clips marked **Duck**
+  dip under the key. Their reverb, flange and delay sends follow the dip
+  without cutting off existing tails. Other clips no longer pump along.
+
+- Splitting a muted clip now keeps both halves muted. You can unmute
+  either half independently, even after saving and reopening the project.
+- Splitting a clip during a tempo ramp no longer pulls the mix back
+  toward the song's native BPM. The new marker follows the existing curve.
+
+- New **BAKE** renders remember which volume and pan points belong to
+  each Draw. After **UNBAKE**, **Delete Draw** works again. Older bakes
+  can only restore the points they saved.
+- UNBAKE no longer erases edits in the audio margins of a trimmed clip or
+  on the other half of a split. A Draw that crosses a boundary is divided
+  into independently removable strokes. Edits inside the restored section
+  are still replaced.
+
+- New **BAKE** renders keep the level and stereo balance you heard. The clip
+  EQ is no longer applied twice. You can adjust it again after baking;
+  **UNBAKE** restores the original EQ and automation.
+- BAKE now uses 32-bit float WAVs to preserve peaks above 0 dBFS. These
+  working files use roughly twice the space of the old 16-bit bakes.
+  WAV and MP3 exports are unchanged.
+- Existing bakes keep their previous playback levels. To use the new
+  processing, save a copy before unbaking and baking again: unbaking
+  replaces automation drawn over the baked section.
+
+- A failed re-analysis keeps the previous BPM, downbeat, beatgrid and
+  waveform. If a new grid would overlap a neighbouring clip, MixCanvas keeps
+  the old one and explains why in the Beatgrid Editor. You can retry there.
+- An interrupted analysis no longer leaves a song stuck on **Analyzing**.
+  A failed automatic upgrade won't repeat at every launch.
+- Late analysis, waveform, Snap, stem and **BAKE** results are discarded
+  when their source or session changes. If you edit the automation while
+  baking, the old render cannot erase the new edit. Run BAKE again.
+
+- Reopening a mix keeps the saved BPM, first downbeat and timing, even if
+  the same song has a different local analysis. In the Beatgrid Editor,
+  **Restore Automatic** previews the local grid in the fields. **Save**
+  applies it to this session. Save the project to make the change permanent.
+- Loading a mix with overlapping clips on the same track now stops before
+  replacing the current session.
+- Project formats 2 and 3 are unchanged. The working Library upgrades to
+  schema 42. Back up **MixCanvas Files** before launching this build if
+  you need to go back to a version that only reads schema 41 or earlier.
+
+- **Save As** checks every stem and baked clip, including audio needed by
+  Undo and Redo. If a render is missing or a copy fails, the previous project
+  file and your working audio stay in place. The error identifies the file.
+- If the project was written but the active session could not switch to it,
+  MixCanvas keeps both sets of audio and tells you which file to reopen.
+
+### December 20 — Media, history and export
+
+- **Remove Track** is disabled for songs still on the timeline, including
+  muted clips. If removal affects Undo or Redo, MixCanvas shows how many
+  steps you would lose and asks first. Your audio file stays on disk.
+- A failed Undo or Redo no longer uses up a history step.
+
+- Undo and Redo now restore the correct audio after BAKE, UNBAKE, VOX/MUS,
+  splitting or removing a clip, and clearing the timeline. Replacing a clip
+  and undoing Mute no longer plays the previous song’s baked audio.
+- Undo keeps each render’s waveform, playback offset and baked automation
+  without copying or re-rendering the audio.
+
+- Separating a replacement clip no longer overwrites the vocals or music
+  used by an earlier save. Each VOX/MUS render gets its own pair of WAVs.
+- Both stems and your selection are saved together. If separation fails or
+  the clip is replaced while it runs, MixCanvas discards the result.
+
+- Closing MixCanvas no longer removes saved stems or baked audio from the
+  old Scratch folder. This also protects older projects named `Scratch`.
+- New saves use a separate media folder per project. Saving a copy under
+  the same name in another folder keeps the two sets of media separate.
+  Keep the entire **MixCanvas Files** folder, including older drafts, when
+  backing up. No project conversion is required.
+- Bounce Mix now refuses to overwrite source tracks, library audio, stems and
+  baked clips, including files kept for Undo. Choose another name if prompted.
+- WAV and MP3 exports replace an existing mix only after the new render finishes
+  successfully. If a source fails to open during rendering, the bounce reports
+  an error instead of saving silence. This also applies with normalization on.
+
 ## 1.9.5 — 2026-11-17
 
 ### Added

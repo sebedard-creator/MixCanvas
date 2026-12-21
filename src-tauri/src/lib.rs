@@ -1,8 +1,15 @@
 pub mod analysis;
 mod audio;
+mod jobs;
 mod library;
 mod media;
+mod media_history;
+#[cfg(test)]
+mod media_history_tests;
 mod project;
+#[cfg(test)]
+mod session_reference;
+mod stem_job;
 mod tempo;
 mod timeline;
 mod transport;
@@ -10,16 +17,13 @@ mod transport;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
-use analysis::{BeatModelPaths, analyze_audio, analyze_audio_near, analyze_waveform};
+use analysis::{BatchAnalyzer, BeatModelPaths, analyze_audio_near, analyze_waveform};
 use audio::{
     BounceFormat, BounceSummary, PreviewEngine, PreviewSnapshot, TimelinePlaybackEngine,
-    bounce_timeline, bounce_timeline_with_normalization,
+    bounce_timeline_with_normalization,
 };
 use library::{AnalysisBatchResult, LibraryImportResult, LibraryStore, LibraryTrack};
 use tauri::{Emitter, Manager, State};
@@ -28,18 +32,15 @@ use transport::{TimelineTransport, TimelineTransportSnapshot};
 
 type AudioState = Arc<Mutex<PreviewEngine>>;
 type LibraryState = Arc<Mutex<LibraryStore>>;
-type AnalysisState = Arc<AtomicBool>;
+// Un seul décodage d'analyse à la fois, sans réserver la bibliothèque.
+// Attendre entre deux fichiers ne bloque ni la lecture ni les commandes.
+type AnalysisState = Arc<Mutex<()>>;
 type TimelineTransportState = Arc<Mutex<TimelineTransport>>;
 type TimelinePlaybackState = Arc<Mutex<TimelinePlaybackEngine>>;
-/// Où vont les médias, et à quel projet ils appartiennent en ce moment.
-///
-/// Le nom démarre à `Scratch` et suit le fichier dès qu'on enregistre ou qu'on
-/// ouvre. C'est lui qui décide du sous-dossier : sans état, chaque stem serait
-/// versé au même endroit que ceux de tous les autres projets, ce qui était le
-/// cas et ce qui empêchait de savoir à qui appartenait quoi.
+/// Seul un brouillon créé pendant cette exécution est éligible au nettoyage.
 struct MediaLocation {
-    root: std::path::PathBuf,
-    project: String,
+    root: PathBuf,
+    project: media::MediaProject,
 }
 
 type MediaState = Arc<Mutex<MediaLocation>>;
@@ -72,17 +73,16 @@ fn suspend_timeline_audio(
     playback_state: &State<'_, TimelinePlaybackState>,
     transport_state: &State<'_, TimelineTransportState>,
 ) -> Result<(), String> {
-    let (tempo_map, end_beat) = timeline_timing(library_state)?;
-    {
-        let mut playback = playback_state
-            .lock()
-            .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?;
-        playback.pause_if_playing();
-        playback.release_output();
-    }
-    with_timeline_transport(transport_state, |transport| {
-        transport.pause(&tempo_map, end_beat)
-    })?;
+    with_playback_timing(
+        library_state,
+        playback_state,
+        transport_state,
+        |player, transport, map, end| {
+            player.pause_if_playing();
+            player.release_output();
+            transport.pause(map, end)
+        },
+    )?;
     Ok(())
 }
 
@@ -171,12 +171,17 @@ async fn import_library_paths(
     state: State<'_, LibraryState>,
 ) -> Result<LibraryImportResult, String> {
     let library = Arc::clone(state.inner());
-
+    let job = library
+        .lock()
+        .map_err(|_| "The library is in an invalid state.")?
+        .start_import()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut library = library
+        let prepared = job.inspect(paths);
+        let result = library
             .lock()
-            .map_err(|_| "The library is in an invalid state.".to_owned())?;
-        library.import_paths(paths)
+            .map_err(|_| "The library is in an invalid state.".to_owned())?
+            .finish_import(prepared)?;
+        Ok(result.check_files())
     })
     .await
     .map_err(|error| format!("The library import failed: {error}"))?
@@ -185,9 +190,10 @@ async fn import_library_paths(
 #[tauri::command]
 fn remove_library_track(
     id: i64,
+    file_path: String,
     state: State<'_, LibraryState>,
 ) -> Result<Vec<LibraryTrack>, String> {
-    with_library(&state, |library| library.remove_track(id))
+    with_library(&state, |library| library.remove_track(id, &file_path))
 }
 
 /// Tourne la grille d'un morceau d'un temps, sans toucher à son tempo.
@@ -246,8 +252,7 @@ fn with_timeline(
     operation(&mut library.connection)
 }
 
-/// Écrit la session courante dans un fichier de projet.
-/// Rend le mix complet dans un fichier WAV, hors ligne.
+/// Rend le mix complet dans un fichier WAV ou MP3, hors ligne.
 ///
 /// Le verrou de la bibliothèque n'est tenu que le temps de construire le plan :
 /// le rendu lui-même peut durer des minutes, et l'interface doit rester
@@ -263,19 +268,23 @@ async fn bounce_mix(
     library_state: State<'_, LibraryState>,
     media_state: State<'_, MediaState>,
 ) -> Result<BounceSummary, String> {
-    let plan = {
-        let library = library_state
-            .lock()
-            .map_err(|_| "The library is in an invalid state.".to_owned())?;
-        timeline::render_plan(&library.connection)?
-    };
     let cache_root = media_state
         .lock()
         .map_err(|_| "The media folder is in an invalid state.".to_owned())?
         .root
         .clone();
+    let library = Arc::clone(library_state.inner());
 
     tauri::async_runtime::spawn_blocking(move || {
+        let (plan, media) = {
+            let library = library
+                .lock()
+                .map_err(|_| "The library is in an invalid state.".to_owned())?;
+            (
+                timeline::render_plan(&library.connection)?,
+                media::BounceMedia::collect(&library.connection, cache_root)?,
+            )
+        };
         let mut report = |fraction: f64| {
             // Un échec d'émission ne doit pas interrompre un rendu de plusieurs
             // minutes : au pire la barre cesse d'avancer.
@@ -287,7 +296,7 @@ async fn bounce_mix(
             format,
             mastering,
             normalize,
-            &cache_root,
+            Some(&media),
             &mut report,
         )
     })
@@ -462,131 +471,44 @@ fn separation_resources(
     ))
 }
 
-/// Sépare un morceau en deux stems, hors ligne.
-///
-/// Comme le bounce : le verrou n'est tenu que le temps de lire le chemin, et le
-/// travail part sur un fil bloquant. Une séparation dure des minutes, et
-/// l'interface doit rester vivante.
-///
-/// La séparation appartient au **morceau**. Elle n'est faite qu'une fois : tous
-/// les clips de ce morceau, présents et futurs, basculeront ensuite sans rien
-/// recalculer.
+/// Le calcul s'effectue sans verrou. Le changement de source et la publication
+/// des deux fichiers sont un seul geste, sur le clip qui a lancé le calcul.
 #[tauri::command]
 async fn separate_clip_stems(
     clip_id: i64,
+    stem: String,
     app: tauri::AppHandle,
     library_state: State<'_, LibraryState>,
     media_state: State<'_, MediaState>,
-) -> Result<TimelineSnapshot, String> {
-    // Ce qu'on sépare : le fichier cuit du clip s'il en a un, sinon la fenêtre
-    // que le clip découpe dans son morceau. Lu sous le verrou, puis relâché — le
-    // rendu dure des minutes.
-    //
-    // Séparer la source d'un clip cuit donnerait une voix sans les effets qu'on
-    // vient d'y cuire, et le moteur ne la jouerait pas : sur un clip cuit, c'est
-    // le WAV cuit qu'on entend. Le fichier cuit ne contient déjà que la fenêtre
-    // du clip, d'où l'absence de fenêtre à découper — mais il garde son décalage
-    // dans le morceau d'origine, et le stem doit reprendre exactement celui-là
-    // pour que le rognage et la grille du clip restent valables.
-    let (source, window, baked_from_ms) = {
+    playback_state: State<'_, TimelinePlaybackState>,
+    transport_state: State<'_, TimelineTransportState>,
+) -> Result<TimelineEdit, String> {
+    let (runtime, model) = separation_resources(&app)?;
+    let job = {
         let library = library_state
             .lock()
             .map_err(|_| "The library is in an invalid state.".to_owned())?;
-        let snapshot = timeline::snapshot(&library.connection)?;
-        let clip = snapshot
-            .clips
-            .iter()
-            .find(|clip| clip.id == clip_id)
-            .ok_or_else(|| "This clip is no longer on the timeline.".to_owned())?;
-        match timeline::baked_audio_source(&library.connection, clip_id) {
-            Some((path, from_ms)) => (path, None, Some(from_ms)),
-            None => {
-                let window = timeline::clip_source_window_ms(clip)
-                    .ok_or_else(|| "This track needs its BPM analyzed first.".to_owned())?;
-                (clip.file_path.clone(), Some(window), None)
-            }
-        }
+        stem_job::StemJob::start(
+            &library.connection,
+            clip_id,
+            media_folder(&media_state, "stems")?,
+        )?
     };
-    let from_bake = baked_from_ms.is_some();
-
-    let (runtime, model) = separation_resources(&app)?;
-    let output_dir = media_folder(&media_state, "stems")?;
-
     let reporter = app.clone();
-    let files = tauri::async_runtime::spawn_blocking(move || {
-        let mut report = |fraction: f64| {
-            // Comme pour le bounce : un échec d'émission ne doit pas
-            // interrompre un travail de plusieurs minutes.
-            let _ = reporter.emit("stems-progress", fraction);
-        };
-        audio::stems::separate_track(
-            std::path::Path::new(&source),
-            &runtime,
-            &model,
-            &output_dir,
-            window,
-            // Un nom distinct par origine : les deux jeux coexistent en base, et
-            // un nom partagé les ferait s'écraser sur le disque.
-            &if from_bake {
-                format!("clip-{clip_id}-baked")
-            } else {
-                format!("clip-{clip_id}")
-            },
-            &mut report,
-        )
+    let (job, files) = tauri::async_runtime::spawn_blocking(move || {
+        let files = job.render(&runtime, &model, |fraction| {
+            let _ = reporter.emit("stems-progress", fraction * 0.99);
+        })?;
+        Ok::<_, String>((job, files))
     })
     .await
     .map_err(|error| format!("The separation was interrupted: {error}"))??;
 
-    let library = library_state
-        .lock()
-        .map_err(|_| "The library is in an invalid state.".to_owned())?;
-    for (kind, path, peaks) in [
-        ("vocals", files.vocals, files.vocals_waveform),
-        (
-            "instrumental",
-            files.instrumental,
-            files.instrumental_waveform,
-        ),
-    ] {
-        library
-            .connection
-            .execute(
-                "INSERT INTO clip_stems
-                 (clip_id, kind, file_path, source_from_ms, bucket_count,
-                  left_min, left_max, left_rms, right_min, right_max, right_rms,
-                  from_bake)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(clip_id, kind, from_bake) DO UPDATE SET
-                     file_path = excluded.file_path,
-                     source_from_ms = excluded.source_from_ms,
-                     bucket_count = excluded.bucket_count,
-                     left_min = excluded.left_min,
-                     left_max = excluded.left_max,
-                     left_rms = excluded.left_rms,
-                     right_min = excluded.right_min,
-                     right_max = excluded.right_max,
-                     right_rms = excluded.right_rms",
-                rusqlite::params![
-                    clip_id,
-                    kind,
-                    path.to_string_lossy(),
-                    // Le stem d'un fichier cuit reprend le décalage de ce
-                    // fichier : il couvre exactement la même étendue.
-                    baked_from_ms.unwrap_or(files.source_from_ms).round() as i64,
-                    peaks.left_min.len() as i64,
-                    library::encode_waveform_values(&peaks.left_min),
-                    library::encode_waveform_values(&peaks.left_max),
-                    library::encode_waveform_values(&peaks.left_rms),
-                    library::encode_waveform_values(&peaks.right_min),
-                    library::encode_waveform_values(&peaks.right_max),
-                    library::encode_waveform_values(&peaks.right_rms),
-                    i64::from(from_bake),
-                ],
-            )
-            .map_err(|error| format!("Could not record the stem: {error}"))?;
-    }
-    timeline::snapshot(&library.connection)
+    let result = edit_timeline(&library_state, &playback_state, &transport_state, |db| {
+        job.commit(db, &media_folder(&media_state, "stems")?, files, &stem)
+    })?;
+    let _ = app.emit("stems-progress", 1.0);
+    Ok(result)
 }
 
 /// Cuit un clip : ses effets passent dans un fichier à lui.
@@ -600,83 +522,54 @@ async fn bake_clip(
     app: tauri::AppHandle,
     library_state: State<'_, LibraryState>,
     media_state: State<'_, MediaState>,
-) -> Result<TimelineSnapshot, String> {
-    let spec = {
+    playback_state: State<'_, TimelinePlaybackState>,
+    transport_state: State<'_, TimelineTransportState>,
+) -> Result<TimelineEdit, String> {
+    let (job, folder) = {
         let library = library_state
             .lock()
             .map_err(|_| "The library is in an invalid state.".to_owned())?;
-        timeline::prepare_bake(&library.connection, clip_id)?
+        (
+            timeline::prepare_bake(&library.connection, clip_id)?,
+            media_folder(&media_state, "bakes")?,
+        )
     };
-
-    let folder = media_folder(&media_state, "bakes")?;
-    // L'horodatage évite qu'une seconde cuisson du même clip écrase le fichier
-    // que le moteur est peut-être en train de lire.
-    let path = folder.join(format!(
-        "clip-{clip_id}-{}.wav",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|since| since.as_millis())
-            .unwrap_or_default()
-    ));
-
+    let path = folder.join(format!("clip-{clip_id}-{}.wav", uuid::Uuid::new_v4()));
     let reporter = app.clone();
-    let render_path = path.clone();
-    let plan = spec.plan;
-    tauri::async_runtime::spawn_blocking(move || {
+    let (job, output, waveform) = tauri::async_runtime::spawn_blocking(move || {
         let mut report = |fraction: f64| {
-            let _ = reporter.emit("bake-progress", fraction);
+            let _ = reporter.emit("bake-progress", fraction * 0.99);
         };
-        // Un clip cuit reste dans la chaîne du programme : sans perte, et
-        // sans limiteur d'outil.
-        bounce_timeline(&plan, &render_path, BounceFormat::Wav, None, &mut report)
+        let output = audio::render_bake(&job.spec.plan, path, &mut report)?;
+        let waveform = analyze_waveform(&output.path)?;
+        Ok::<_, String>((job, output, waveform))
     })
     .await
     .map_err(|error| format!("The bake was interrupted: {error}"))??;
 
-    // La forme d'onde du fichier cuit : le clip doit montrer ce qu'il joue
-    // maintenant, filtre compris, et non l'onde d'avant la cuisson.
-    let waveform = analyze_waveform(&path).ok();
-
-    let mut library = library_state
-        .lock()
-        .map_err(|_| "The library is in an invalid state.".to_owned())?;
-    timeline::commit_bake(
-        &mut library.connection,
-        clip_id,
-        &path.to_string_lossy(),
-        spec.source_from_ms,
-        &spec.removed,
-        waveform.as_ref(),
-    )
+    let result = edit_timeline(&library_state, &playback_state, &transport_state, |db| {
+        if folder != media_folder(&media_state, "bakes")? {
+            return Err("The project changed during BAKE.".to_owned());
+        }
+        output.verify()?;
+        timeline::commit_bake(db, &job, &output.path.to_string_lossy(), Some(&waveform))
+    })?;
+    output.publish();
+    let _ = app.emit("bake-progress", 1.0);
+    Ok(result)
 }
 
-/// Défait une cuisson : l'automation revient, le fichier part.
-///
-/// Décuit un clip : l'automation revient, la cuisson se détache.
-///
-/// **Le fichier n'est plus effacé ici.** Il l'était dès que plus aucun clip de
-/// la session ne le désignait, ce qui paraît suffisant et ne l'est pas : un
-/// `.mixcanvas` enregistré plus tôt peut encore le référencer. Le scénario tient
-/// en quatre gestes — cuire, enregistrer, décuire, rouvrir la sauvegarde — et
-/// le projet rouvert se retrouvait à jouer la source sans les effets qu'on y
-/// avait cuits. Prouver qu'un chemin est dans notre dossier ne prouve pas que
-/// plus personne n'en a besoin.
-///
-/// La récupération de la place passe donc par le balayage des orphelins, qui
-/// s'exécute à la fermeture et ne touche **que** le dossier `Scratch` : les
-/// médias d'un projet nommé lui sont invisibles par construction. Une cuisson
-/// abandonnée survit ainsi jusqu'à la fermeture au lieu de disparaître à
-/// l'instant où quelqu'un pourrait encore en avoir besoin.
+/// Décuit le clip sans supprimer le WAV : un projet fermé peut encore le lire.
 #[tauri::command]
 fn unbake_clip(
     clip_id: i64,
     library_state: State<'_, LibraryState>,
-) -> Result<TimelineSnapshot, String> {
-    let mut library = library_state
-        .lock()
-        .map_err(|_| "The library is in an invalid state.".to_owned())?;
-    let (snapshot, _) = timeline::unbake_clip(&mut library.connection, clip_id)?;
-    Ok(snapshot)
+    playback_state: State<'_, TimelinePlaybackState>,
+    transport_state: State<'_, TimelineTransportState>,
+) -> Result<TimelineEdit, String> {
+    edit_timeline(&library_state, &playback_state, &transport_state, |db| {
+        timeline::unbake_clip(db, clip_id).map(|(snapshot, _)| snapshot)
+    })
 }
 
 /// Le dossier où écrire un média du projet courant.
@@ -684,7 +577,7 @@ fn media_folder(media_state: &State<'_, MediaState>, kind: &str) -> Result<PathB
     let location = media_state
         .lock()
         .map_err(|_| "The media folder is in an invalid state.".to_owned())?;
-    media::project_media_folder(&location.root, &location.project, kind)
+    media::project_media_folder(&location.root, &location.project.folder(), kind)
 }
 
 #[tauri::command]
@@ -696,36 +589,55 @@ fn save_project(
     transport_state: State<'_, TimelineTransportState>,
 ) -> Result<(), String> {
     let target = std::path::Path::new(&path);
-    let project = media::project_folder_name(target);
-    let (root, current) = {
-        let location = media_state
-            .lock()
-            .map_err(|_| "The media folder is in an invalid state.".to_owned())?;
-        (location.root.clone(), location.project.clone())
-    };
+    let current = media_state
+        .lock()
+        .map_err(|_| "The media folder is in an invalid state.".to_owned())?
+        .project
+        .clone();
 
-    // Le moteur tient ses décodeurs ouverts pendant la lecture, et Windows
-    // refuse de déplacer un fichier ouvert. On le fait taire avant de toucher
-    // aux fichiers — comme pour l'ouverture d'un projet, et pour la même
-    // raison.
-    if media::relocation_for(&current, &project) != media::Relocation::None {
+    // Libérer les décodeurs avant un changement de dossier.
+    let project = current.saved_as(target);
+    if current.folder() != project.folder() {
         suspend_timeline_audio(&library_state, &playback_state, &transport_state)?;
     }
 
     let mut library = library_state
         .lock()
         .map_err(|_| "The library is in an invalid state.".to_owned())?;
-    media::relocate_project_media(&mut library.connection, &root, &current, &project)?;
-    // Le projet est écrit **après** le déménagement : c'est ainsi qu'il porte
-    // les chemins d'arrivée. Écrit avant, il désignerait des fichiers qui ne
-    // sont déjà plus là.
-    project::write_to(&library.connection, target)?;
-
+    // Même ordre de verrous que lors de l'ouverture et de la séparation.
+    // Une fois la sauvegarde publiée, le basculement ne doit plus échouer.
     let mut location = media_state
         .lock()
         .map_err(|_| "The media folder is in an invalid state.".to_owned())?;
+    if location.project != current {
+        return Err("The active project changed. Please try saving again.".to_owned());
+    }
+    current.save(&mut library.connection, &location.root, &project)?;
     location.project = project;
     Ok(())
+}
+
+#[tauri::command]
+async fn pack_project(
+    folder: String,
+    app: tauri::AppHandle,
+    library_state: State<'_, LibraryState>,
+) -> Result<String, String> {
+    let library = Arc::clone(library_state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = {
+            let library = library
+                .lock()
+                .map_err(|_| "The library is in an invalid state.")?;
+            project::collect(&library.connection)?
+        };
+        let path = project::portable::pack(session, Path::new(&folder), |done, total| {
+            let _ = app.emit("pack-progress", (done, total));
+        })?;
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|error| format!("Packing was interrupted: {error}"))?
 }
 
 /// Remplace la session courante par celle d'un fichier de projet.
@@ -733,28 +645,34 @@ fn save_project(
 /// Le moteur audio est arrêté avant l'écriture : reconstruire la timeline sous
 /// une lecture en cours reviendrait à changer le plan pendant qu'il est joué.
 #[tauri::command]
-fn load_project(
+async fn load_project(
     path: String,
+    audio_folder: Option<String>,
     library_state: State<'_, LibraryState>,
     media_state: State<'_, MediaState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
 ) -> Result<TimelineSnapshot, String> {
-    let file = project::read_from(std::path::Path::new(&path))?;
-    suspend_timeline_audio(&library_state, &playback_state, &transport_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        project::apply(connection, &file)?;
-        timeline::snapshot(connection)
-    })?;
-
-    // Les médias qu'on écrira ensuite appartiennent désormais à ce projet-ci.
-    // Sans ça, un stem séparé après une ouverture serait écrit dans le dossier
-    // du projet précédent, et le déménagement suivant l'y oublierait.
-    let mut location = media_state
-        .lock()
-        .map_err(|_| "The media folder is in an invalid state.".to_owned())?;
-    location.project = media::project_folder_name(std::path::Path::new(&path));
-    Ok(snapshot)
+    let source = PathBuf::from(&path);
+    let file = tauri::async_runtime::spawn_blocking(move || match audio_folder {
+        Some(folder) => project::read_with_audio_folder(&source, Some(Path::new(&folder))),
+        None => project::read_from(&source),
+    })
+    .await
+    .map_err(|error| format!("Opening the project was interrupted: {error}"))??;
+    replace_timeline_session(
+        &library_state,
+        &playback_state,
+        &transport_state,
+        |library| {
+            let mut location = media_state
+                .lock()
+                .map_err(|_| "The media folder is in an invalid state.".to_owned())?;
+            let snapshot = project::apply(&mut library.connection, &file)?;
+            location.project = file.media_location(Path::new(&path));
+            Ok(snapshot)
+        },
+    )
 }
 
 #[tauri::command]
@@ -771,27 +689,24 @@ fn add_timeline_clip(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        if let Some(insertion) = insertion {
-            timeline::insert_clip(
-                connection,
-                library_track_id,
-                insertion.clip_id,
-                insertion.position,
-            )
-        } else {
-            timeline::add_clip(connection, library_track_id, anchor_beat, lane)
-        }
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| {
+            if let Some(insertion) = insertion {
+                timeline::insert_clip(
+                    connection,
+                    library_track_id,
+                    insertion.clip_id,
+                    insertion.position,
+                )
+            } else {
+                timeline::add_clip(connection, library_track_id, anchor_beat, lane)
+            }
+        },
+    )
 }
 
 #[tauri::command]
@@ -801,18 +716,13 @@ fn set_track_tempo_matching(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_track_tempo_matching(connection, id, enabled)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::set_track_tempo_matching(connection, id, enabled),
+    )
 }
 
 #[tauri::command]
@@ -823,18 +733,13 @@ fn move_timeline_clip(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::move_clip(connection, clip_id, anchor_beat, lane)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::move_clip(connection, clip_id, anchor_beat, lane),
+    )
 }
 
 #[tauri::command]
@@ -845,18 +750,13 @@ fn trim_timeline_clip(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_clip_trim(connection, clip_id, trim_start_beats, trim_end_beats)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::set_clip_trim(connection, clip_id, trim_start_beats, trim_end_beats),
+    )
 }
 
 /// Le tempo visé à l'ancre de ce clip. `None` lui rend la vitesse de son
@@ -869,18 +769,13 @@ fn set_timeline_clip_tempo_target(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_clip_tempo_target(connection, clip_id, target_bpm)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::set_clip_tempo_target(connection, clip_id, target_bpm),
+    )
 }
 
 #[tauri::command]
@@ -890,39 +785,44 @@ fn move_timeline_tempo_point(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::move_tempo_point(connection, clip_id, tempo_anchor_beat)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::move_tempo_point(connection, clip_id, tempo_anchor_beat),
+    )
 }
 
 #[tauri::command]
 fn remove_timeline_clip(
     clip_id: i64,
-    state: State<'_, LibraryState>,
-) -> Result<TimelineSnapshot, String> {
-    with_timeline(&state, |connection| {
-        timeline::remove_clip(connection, clip_id)
+    library_state: State<'_, LibraryState>,
+    playback_state: State<'_, TimelinePlaybackState>,
+    transport_state: State<'_, TimelineTransportState>,
+) -> Result<TimelineEdit, String> {
+    edit_timeline(&library_state, &playback_state, &transport_state, |db| {
+        timeline::remove_clip(db, clip_id)
     })
 }
 
-fn synchronize_lane_mix(
-    snapshot: &TimelineSnapshot,
-    playback_state: &State<'_, TimelinePlaybackState>,
-) -> Result<(), String> {
-    playback_state
+/// No queue rebuild for these atomic controls. Acquire both locks before
+/// writing so a lock failure cannot turn a committed change into an IPC error.
+fn edit_mix_control(
+    library: &Mutex<LibraryStore>,
+    playback: &Mutex<TimelinePlaybackEngine>,
+    edit: impl FnOnce(&rusqlite::Connection) -> Result<TimelineSnapshot, String>,
+    apply: impl FnOnce(&TimelinePlaybackEngine, &TimelineSnapshot),
+) -> Result<TimelineEdit, String> {
+    let library = library
         .lock()
-        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?
-        .set_audible_lane_mask(timeline::audible_lane_mask(snapshot));
-    Ok(())
+        .map_err(|_| "The library is in an invalid state.".to_owned())?;
+    let playback = playback
+        .lock()
+        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?;
+    let snapshot = edit(&library.connection)?;
+    apply(&playback, &snapshot);
+    Ok(TimelineEdit::committed(snapshot))
 }
 
 #[tauri::command]
@@ -931,12 +831,13 @@ fn set_timeline_lane_muted(
     is_muted: bool,
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
-) -> Result<TimelineSnapshot, String> {
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_lane_muted(connection, lane, is_muted)
-    })?;
-    synchronize_lane_mix(&snapshot, &playback_state)?;
-    Ok(snapshot)
+) -> Result<TimelineEdit, String> {
+    edit_mix_control(
+        &library_state,
+        &playback_state,
+        |connection| timeline::set_lane_muted(connection, lane, is_muted),
+        |player, snapshot| player.set_audible_lane_mask(timeline::audible_lane_mask(snapshot)),
+    )
 }
 
 /// Quelles pistes tiennent le bouton d'un effet enfoncé, un bit par piste.
@@ -1001,18 +902,13 @@ fn write_timeline_effect_span(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::write_effect_span(connection, effect, lane, start_beat, end_beat)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::write_effect_span(connection, effect, lane, start_beat, end_beat),
+    )
 }
 
 /// Efface l'automation d'un effet — ou de tous — sur une plage.
@@ -1029,18 +925,13 @@ fn clear_timeline_effect_range(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::clear_effect_range(connection, effect, lane, start_beat, end_beat)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::clear_effect_range(connection, effect, lane, start_beat, end_beat),
+    )
 }
 
 #[tauri::command]
@@ -1048,17 +939,13 @@ fn set_timeline_limiter_enabled(
     limiter_enabled: bool,
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
-) -> Result<TimelineSnapshot, String> {
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_limiter_enabled(connection, limiter_enabled)
-    })?;
-    // Shared atomically with the queued source, like Mute and Solo: the change
-    // is audible immediately, without rebuilding the plan.
-    playback_state
-        .lock()
-        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?
-        .set_limiter_enabled(snapshot.limiter_enabled);
-    Ok(snapshot)
+) -> Result<TimelineEdit, String> {
+    edit_mix_control(
+        &library_state,
+        &playback_state,
+        |connection| timeline::set_limiter_enabled(connection, limiter_enabled),
+        |player, snapshot| player.set_limiter_enabled(snapshot.limiter_enabled),
+    )
 }
 
 #[tauri::command]
@@ -1066,15 +953,13 @@ fn set_timeline_compressor_enabled(
     compressor_enabled: bool,
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
-) -> Result<TimelineSnapshot, String> {
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_compressor_enabled(connection, compressor_enabled)
-    })?;
-    playback_state
-        .lock()
-        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?
-        .set_compressor_enabled(snapshot.compressor_enabled);
-    Ok(snapshot)
+) -> Result<TimelineEdit, String> {
+    edit_mix_control(
+        &library_state,
+        &playback_state,
+        |connection| timeline::set_compressor_enabled(connection, compressor_enabled),
+        |player, snapshot| player.set_compressor_enabled(snapshot.compressor_enabled),
+    )
 }
 
 /// Naming the key changes which clip is heard, so unlike the master switches
@@ -1086,18 +971,13 @@ fn set_timeline_sidechain_role(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_sidechain_role(connection, clip_id, role)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::set_sidechain_role(connection, clip_id, role),
+    )
 }
 
 #[tauri::command]
@@ -1106,12 +986,13 @@ fn set_timeline_lane_solo(
     is_solo: bool,
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
-) -> Result<TimelineSnapshot, String> {
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_lane_solo(connection, lane, is_solo)
-    })?;
-    synchronize_lane_mix(&snapshot, &playback_state)?;
-    Ok(snapshot)
+) -> Result<TimelineEdit, String> {
+    edit_mix_control(
+        &library_state,
+        &playback_state,
+        |connection| timeline::set_lane_solo(connection, lane, is_solo),
+        |player, snapshot| player.set_audible_lane_mask(timeline::audible_lane_mask(snapshot)),
+    )
 }
 
 #[tauri::command]
@@ -1121,18 +1002,13 @@ fn add_timeline_volume_node(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::add_volume_node(connection, lane, beat)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::add_volume_node(connection, lane, beat),
+    )
 }
 
 #[tauri::command]
@@ -1143,18 +1019,13 @@ fn move_timeline_volume_node(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::move_volume_node(connection, node_id, beat, gain_db)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::move_volume_node(connection, node_id, beat, gain_db),
+    )
 }
 
 #[tauri::command]
@@ -1163,18 +1034,13 @@ fn delete_timeline_volume_node(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::delete_volume_node(connection, node_id)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::delete_volume_node(connection, node_id),
+    )
 }
 
 /// Écrit une forme d'automation d'un seul trait.
@@ -1197,20 +1063,17 @@ fn draw_timeline_volume_shape(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::draw_volume_shape(
-            connection, lane, start_beat, end_beat, &nodes, &shape, period,
-        )
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| {
+            timeline::draw_volume_shape(
+                connection, lane, start_beat, end_beat, &nodes, &shape, period,
+            )
+        },
+    )
 }
 
 // Même raison que `draw_timeline_filter_bubble`.
@@ -1226,20 +1089,17 @@ fn draw_timeline_pan_shape(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::draw_pan_shape(
-            connection, lane, start_beat, end_beat, &nodes, &shape, period,
-        )
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| {
+            timeline::draw_pan_shape(
+                connection, lane, start_beat, end_beat, &nodes, &shape, period,
+            )
+        },
+    )
 }
 
 #[tauri::command]
@@ -1249,18 +1109,13 @@ fn draw_timeline_filter_stroke(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::draw_filter_stroke(connection, lane, &nodes)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::draw_filter_stroke(connection, lane, &nodes),
+    )
 }
 
 #[tauri::command]
@@ -1270,18 +1125,13 @@ fn set_timeline_clip_stem(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_clip_stem(connection, clip_id, &stem)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::set_clip_stem(connection, clip_id, &stem),
+    )
 }
 
 #[tauri::command]
@@ -1291,18 +1141,13 @@ fn add_timeline_pan_node(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::add_pan_node(connection, lane, beat)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::add_pan_node(connection, lane, beat),
+    )
 }
 
 #[tauri::command]
@@ -1313,18 +1158,13 @@ fn move_timeline_pan_node(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::move_pan_node(connection, node_id, beat, value)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::move_pan_node(connection, node_id, beat, value),
+    )
 }
 
 #[tauri::command]
@@ -1333,18 +1173,13 @@ fn delete_timeline_pan_node(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::delete_pan_node(connection, node_id)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::delete_pan_node(connection, node_id),
+    )
 }
 
 #[tauri::command]
@@ -1353,18 +1188,13 @@ fn delete_timeline_draw_group(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::delete_draw_group(connection, group_id)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::delete_draw_group(connection, group_id),
+    )
 }
 
 // A Tauri command receives its parameters flat, alongside the three pieces of
@@ -1382,27 +1212,24 @@ fn draw_timeline_filter_bubble(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
+) -> Result<TimelineEdit, String> {
     let replaced_range = replaced_start_beat.zip(replaced_end_beat);
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::draw_filter_bubble(
-            connection,
-            lane,
-            start_beat,
-            width_beats,
-            value,
-            shape,
-            replaced_range,
-        )
-    })?;
-    refresh_live_timeline_after_edit(
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| {
+            timeline::draw_filter_bubble(
+                connection,
+                lane,
+                start_beat,
+                width_beats,
+                value,
+                shape,
+                replaced_range,
+            )
+        },
+    )
 }
 
 #[tauri::command]
@@ -1413,18 +1240,24 @@ fn clear_timeline_filter_range(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::clear_filter_range(connection, lane, start_beat, end_beat)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::clear_filter_range(connection, lane, start_beat, end_beat),
+    )
+}
+
+#[tauri::command]
+fn release_history_media(
+    revisions: Vec<String>,
+    library_state: State<'_, LibraryState>,
+) -> Result<(), String> {
+    let mut library = library_state
+        .lock()
+        .map_err(|_| "The library is in an invalid state.".to_owned())?;
+    media_history::release(&mut library.connection, &revisions)
 }
 
 #[tauri::command]
@@ -1433,18 +1266,13 @@ fn restore_timeline_snapshot(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let restored = with_timeline(&library_state, |connection| {
-        timeline::restore_snapshot(connection, &snapshot)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(restored)
+        |connection| timeline::restore_snapshot(connection, &snapshot),
+    )
 }
 
 #[tauri::command]
@@ -1454,18 +1282,14 @@ fn save_clip_eq(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::save_clip_eq(connection, clip_id, &eq_settings)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit<timeline::ClipEqSettings>, String> {
+    edit_with_playback(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::save_clip_eq(connection, clip_id, &eq_settings),
+        |_| None,
+    )
 }
 
 /// Duplique un clip là où la copie ne détruit rien.
@@ -1481,18 +1305,13 @@ fn set_timeline_clip_loop_extent(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_clip_loop_extent(connection, clip_id, lead_beats, tail_beats)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::set_clip_loop_extent(connection, clip_id, lead_beats, tail_beats),
+    )
 }
 
 /// Rend un clip bouclable, ou lui retire cette propriété.
@@ -1508,18 +1327,13 @@ fn set_timeline_clip_looping(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_clip_looping(connection, clip_id, looping)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::set_clip_looping(connection, clip_id, looping),
+    )
 }
 
 /// Coupe ou rétablit un clip.
@@ -1533,18 +1347,13 @@ fn set_timeline_clip_muted(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::set_clip_muted(connection, clip_id, muted)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::set_clip_muted(connection, clip_id, muted),
+    )
 }
 
 #[tauri::command]
@@ -1553,18 +1362,13 @@ fn duplicate_timeline_clip(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::duplicate_clip(connection, clip_id)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::duplicate_clip(connection, clip_id),
+    )
 }
 
 #[tauri::command]
@@ -1574,18 +1378,13 @@ fn split_timeline_clip(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::split_timeline_clip(connection, clip_id, split_beat)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::split_timeline_clip(connection, clip_id, split_beat),
+    )
 }
 
 #[tauri::command]
@@ -1593,18 +1392,13 @@ fn clear_timeline(
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
-) -> Result<TimelineSnapshot, String> {
-    let previous_timing = timeline_timing(&library_state)?;
-    let snapshot = with_timeline(&library_state, |connection| {
-        timeline::clear_timeline(connection)
-    })?;
-    refresh_live_timeline_after_edit(
+) -> Result<TimelineEdit, String> {
+    edit_timeline(
         &library_state,
         &playback_state,
         &transport_state,
-        previous_timing,
-    )?;
-    Ok(snapshot)
+        |connection| timeline::clear_timeline(connection),
+    )
 }
 
 /// Efface la bibliothèque et la timeline d'un coup.
@@ -1619,121 +1413,198 @@ fn clear_library_and_timeline(
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
 ) -> Result<TimelineSnapshot, String> {
-    suspend_timeline_audio(&library_state, &playback_state, &transport_state)?;
-    let library = library_state
+    replace_timeline_session(
+        &library_state,
+        &playback_state,
+        &transport_state,
+        |library| {
+            library.clear_everything()?;
+            media_history::clear(&library.connection)?;
+            timeline::snapshot(&library.connection)
+        },
+    )
+}
+
+/// A project boundary is not a preview. Exclude Play until both the new
+/// session and its empty rack are in place, even for identical render plans.
+fn replace_timeline_session(
+    library_state: &Mutex<LibraryStore>,
+    playback_state: &Mutex<TimelinePlaybackEngine>,
+    transport_state: &Mutex<TimelineTransport>,
+    replace: impl FnOnce(&mut LibraryStore) -> Result<TimelineSnapshot, String>,
+) -> Result<TimelineSnapshot, String> {
+    let mut library = library_state
         .lock()
         .map_err(|_| "The library is in an invalid state.".to_owned())?;
-    library.clear_everything()?;
-    timeline::snapshot(&library.connection)
-}
-
-fn timeline_timing(state: &State<'_, LibraryState>) -> Result<(tempo::TempoMap, f64), String> {
-    let library = state
+    let mut playback = playback_state
         .lock()
-        .map_err(|_| "The library is in an invalid state.".to_owned())?;
-    timeline::project_timing(&library.connection)
-}
-
-fn refresh_live_timeline_after_edit(
-    library_state: &State<'_, LibraryState>,
-    playback_state: &State<'_, TimelinePlaybackState>,
-    transport_state: &State<'_, TimelineTransportState>,
-    previous_timing: (tempo::TempoMap, f64),
-) -> Result<(), String> {
-    let was_playing = playback_state
-        .lock()
-        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?
-        .transport_position(&previous_timing.0, previous_timing.1)
-        .is_some_and(|(_, playing)| playing);
-    if !was_playing {
-        return Ok(());
-    }
-
-    let plan = {
-        let library = library_state
-            .lock()
-            .map_err(|_| "The library is in an invalid state.".to_owned())?;
-        match timeline::render_plan(&library.connection) {
-            Ok(plan) => plan,
-            Err(error) => {
-                // Clearing the timeline, or undoing back to an empty one, leaves
-                // nothing to render. The edit itself already succeeded, so stop
-                // the transport instead of reporting a failure the user cannot act on.
-                let is_empty = timeline::snapshot(&library.connection)
-                    .is_ok_and(|timeline| timeline.clips.is_empty());
-                drop(library);
-                if !is_empty {
-                    return Err(error);
-                }
-                return stop_live_timeline(library_state, playback_state, transport_state);
-            }
-        }
-    };
-    let audio_position = playback_state
-        .lock()
-        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?
-        .refresh_while_playing(&plan, &previous_timing.0, previous_timing.1)?;
-
-    if let Some(position) = audio_position {
-        with_timeline_transport(transport_state, |transport| {
-            transport.synchronize_audio(
-                plan.tempo_map.beat_at_seconds(position.as_secs_f64()),
-                true,
-                plan.end_beat,
-            )
-        })?;
-    }
-    Ok(())
-}
-
-/// Releases the timeline output and parks the transport at the start.
-/// Used when an edit leaves no clip left to play.
-fn stop_live_timeline(
-    library_state: &State<'_, LibraryState>,
-    playback_state: &State<'_, TimelinePlaybackState>,
-    transport_state: &State<'_, TimelineTransportState>,
-) -> Result<(), String> {
-    let (tempo_map, end_beat) = timeline_timing(library_state)?;
-    {
-        let mut playback = playback_state
-            .lock()
-            .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?;
-        playback.pause_if_playing();
-        playback.release_output();
-    }
-    with_timeline_transport(transport_state, |transport| {
-        transport.pause(&tempo_map, end_beat)
-    })?;
-    Ok(())
-}
-
-fn with_timeline_transport(
-    state: &State<'_, TimelineTransportState>,
-    operation: impl FnOnce(&mut TimelineTransport) -> Result<TimelineTransportSnapshot, String>,
-) -> Result<TimelineTransportSnapshot, String> {
-    let mut transport = state
+        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?;
+    let mut transport = transport_state
         .lock()
         .map_err(|_| "The timeline transport is in an invalid state.".to_owned())?;
-    operation(&mut transport)
+    let (map, end) = timeline::project_timing(&library.connection)?;
+    transport.pause(&map, end)?;
+    playback.release_output();
+    let snapshot = replace(&mut library)?;
+    playback.discard_mix();
+    transport.stop_at(0.0, 0.0);
+    Ok(snapshot)
+}
+
+// Never acquire the library lock while holding the player or transport.
+// During playback the plan being heard is authoritative, even if a library
+// analysis has completed since it was queued. Paused edits do not rebuild
+// the player, so a parked cache is not authoritative.
+fn with_playback_timing<T>(
+    library: &Mutex<LibraryStore>,
+    playback: &Mutex<TimelinePlaybackEngine>,
+    transport: &Mutex<TimelineTransport>,
+    operation: impl FnOnce(
+        &mut TimelinePlaybackEngine,
+        &mut TimelineTransport,
+        &tempo::TempoMap,
+        f64,
+    ) -> Result<T, String>,
+) -> Result<T, String> {
+    let lock_player = || {
+        playback
+            .lock()
+            .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())
+    };
+    let mut player = lock_player()?;
+    let (map, end) = if let Some(timing) = player.playing_timing() {
+        timing
+    } else {
+        drop(player);
+        let store = library
+            .lock()
+            .map_err(|_| "The library is in an invalid state.".to_owned())?;
+        let timing = timeline::project_timing(&store.connection)?;
+        player = lock_player()?;
+        // A Play may have won while this request waited for the library.
+        player.playing_timing().unwrap_or(timing)
+    };
+    let mut transport = transport
+        .lock()
+        .map_err(|_| "The timeline transport is in an invalid state.".to_owned())?;
+    operation(&mut player, &mut transport, &map, end)
+}
+
+/// A rejected transaction returns Err. Once it commits, the UI must receive
+/// its snapshot even when the player cannot switch to the new mix.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineEdit<T = TimelineSnapshot> {
+    snapshot: T,
+    playback_error: Option<String>,
+    transport: Option<TimelineTransportSnapshot>,
+}
+
+impl<T> TimelineEdit<T> {
+    fn committed(snapshot: T) -> Self {
+        Self {
+            snapshot,
+            playback_error: None,
+            transport: None,
+        }
+    }
+}
+
+fn edit_timeline(
+    library_state: &Mutex<LibraryStore>,
+    playback_state: &Mutex<TimelinePlaybackEngine>,
+    transport_state: &Mutex<TimelineTransport>,
+    edit: impl FnOnce(&mut rusqlite::Connection) -> Result<TimelineSnapshot, String>,
+) -> Result<TimelineEdit, String> {
+    edit_with_playback(
+        library_state,
+        playback_state,
+        transport_state,
+        edit,
+        |snapshot| Some(snapshot),
+    )
+}
+
+// Only geometry-changing edits need to tell the player about a new end
+// or an empty timeline. EQ returns just the confirmed settings.
+fn edit_with_playback<T>(
+    library_state: &Mutex<LibraryStore>,
+    playback_state: &Mutex<TimelinePlaybackEngine>,
+    transport_state: &Mutex<TimelineTransport>,
+    edit: impl FnOnce(&mut rusqlite::Connection) -> Result<T, String>,
+    geometry: impl FnOnce(&T) -> Option<&TimelineSnapshot>,
+) -> Result<TimelineEdit<T>, String> {
+    // Serialize Play and edits in this order. A callback that reads a sample
+    // takes none of these locks. Fail before writing if a lock is poisoned.
+    let mut library = library_state
+        .lock()
+        .map_err(|_| "The library is in an invalid state.".to_owned())?;
+    let mut playback = playback_state
+        .lock()
+        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?;
+    let mut transport = transport_state
+        .lock()
+        .map_err(|_| "The timeline transport is in an invalid state.".to_owned())?;
+    let snapshot = edit(&mut library.connection)?;
+    let mut result = TimelineEdit::committed(snapshot);
+    let timeline = geometry(&result.snapshot);
+    if timeline.is_some_and(|s| s.clips.is_empty()) {
+        playback.discard_mix();
+        result.transport = Some(transport.stop_at(0.0, 0.0));
+    } else if let Some(beat) = playback.playing_beat() {
+        let previous_end = playback.playing_timing().map_or(beat, |(_, end)| end);
+        let plan = timeline::render_plan(&library.connection);
+        drop(library);
+        let refresh = plan.and_then(|plan| {
+            // Let the old queue play until the new plan is ready.
+            let Some(current) = playback.playing_beat() else {
+                return Ok(transport.stop_at(beat, plan.end_beat));
+            };
+            let position = playback.replace_playing_mix(&plan, current)?;
+            let target = plan.tempo_map.beat_at_seconds(position.as_secs_f64());
+            transport.synchronize_audio(target, target < plan.end_beat, plan.end_beat)
+        });
+        match refresh {
+            Ok(state) => result.transport = Some(state),
+            Err(error) => {
+                playback.discard_mix();
+                let end = timeline.map_or(previous_end, |s| {
+                    s.clips
+                        .iter()
+                        .map(|clip| clip.visual_end_beat)
+                        .fold(0.0, f64::max)
+                });
+                result.transport = Some(transport.stop_at(beat, end));
+                result.playback_error = Some(format!("Edit applied. Playback stopped: {error}"));
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[tauri::command]
 fn timeline_transport_snapshot(
+    app: tauri::AppHandle,
     library_state: State<'_, LibraryState>,
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
 ) -> Result<TimelineTransportSnapshot, String> {
-    let (tempo_map, end_beat) = timeline_timing(&library_state)?;
-    let meter_levels = {
-        let playback = playback_state
-            .lock()
-            .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?;
-        playback.meter_levels()
-    };
-    let snapshot = with_timeline_transport(&transport_state, |transport| {
-        transport.snapshot(&tempo_map, end_beat)
-    })?;
-    Ok(snapshot.with_meter(meter_levels.0, meter_levels.1, meter_levels.2))
+    let (snapshot, warning) = with_playback_timing(
+        &library_state,
+        &playback_state,
+        &transport_state,
+        |player, transport, map, end| {
+            let (left, right, overload, reduction) = player.meter_levels();
+            let snapshot = transport
+                .snapshot(map, end)?
+                .with_meter(left, right, overload, reduction);
+            Ok((snapshot, player.take_playback_warning()))
+        },
+    )?;
+    if let Some(message) = warning {
+        let _ = app.emit("timeline-read-warning", message);
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -1743,41 +1614,38 @@ async fn play_timeline(
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
 ) -> Result<TimelineTransportSnapshot, String> {
-    let plan = {
-        let library = library_state
-            .lock()
-            .map_err(|_| "The library is in an invalid state.".to_owned())?;
-        timeline::render_plan(&library.connection)?
-    };
-    let mut position_beat = {
-        let mut transport = transport_state
-            .lock()
-            .map_err(|_| "The timeline transport is in an invalid state.".to_owned())?;
-        transport.position_beat(&plan.tempo_map, plan.end_beat)?
-    };
-    if position_beat >= plan.end_beat {
-        position_beat = 0.0;
-    }
-    audio_state
-        .lock()
-        .map_err(|_| "The audio engine is in an invalid state.".to_owned())?
-        .release_output();
-
+    let library = Arc::clone(library_state.inner());
+    let audio = Arc::clone(audio_state.inner());
     let playback = Arc::clone(playback_state.inner());
     let transport = Arc::clone(transport_state.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        let target = playback
+        // Hand the plan to the player before allowing the next edit. A Play
+        // queued on a worker must not reinstall a superseded mix.
+        let library = library
             .lock()
-            .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?
-            .prepare_and_play(&plan, position_beat)?;
-        transport
+            .map_err(|_| "The library is in an invalid state.".to_owned())?;
+        let plan = timeline::render_plan(&library.connection)?;
+        let mut playback = playback
             .lock()
-            .map_err(|_| "The timeline transport is in an invalid state.".to_owned())?
-            .synchronize_audio(
-                plan.tempo_map.beat_at_seconds(target.as_secs_f64()),
-                true,
-                plan.end_beat,
-            )
+            .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?;
+        drop(library);
+        let mut transport = transport
+            .lock()
+            .map_err(|_| "The timeline transport is in an invalid state.".to_owned())?;
+        let mut position_beat = transport.position_beat(&plan.tempo_map, plan.end_beat)?;
+        if position_beat >= plan.end_beat {
+            position_beat = 0.0;
+        }
+        audio
+            .lock()
+            .map_err(|_| "The audio engine is in an invalid state.".to_owned())?
+            .release_output();
+        let target = playback.prepare_and_play(&plan, position_beat)?;
+        transport.synchronize_audio(
+            plan.tempo_map.beat_at_seconds(target.as_secs_f64()),
+            true,
+            plan.end_beat,
+        )
     })
     .await
     .map_err(|error| format!("Preparing the timeline audio was interrupted: {error}"))?
@@ -1789,14 +1657,15 @@ fn pause_timeline(
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
 ) -> Result<TimelineTransportSnapshot, String> {
-    let (tempo_map, end_beat) = timeline_timing(&library_state)?;
-    playback_state
-        .lock()
-        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?
-        .pause();
-    with_timeline_transport(&transport_state, |transport| {
-        transport.pause(&tempo_map, end_beat)
-    })
+    with_playback_timing(
+        &library_state,
+        &playback_state,
+        &transport_state,
+        |player, transport, map, end| {
+            player.pause();
+            transport.pause(map, end)
+        },
+    )
 }
 
 #[tauri::command]
@@ -1806,14 +1675,15 @@ fn seek_timeline(
     playback_state: State<'_, TimelinePlaybackState>,
     transport_state: State<'_, TimelineTransportState>,
 ) -> Result<TimelineTransportSnapshot, String> {
-    let (tempo_map, end_beat) = timeline_timing(&library_state)?;
-    playback_state
-        .lock()
-        .map_err(|_| "The timeline audio engine is in an invalid state.".to_owned())?
-        .seek_if_current(position_beat, &tempo_map, end_beat)?;
-    with_timeline_transport(&transport_state, |transport| {
-        transport.seek(position_beat, end_beat)
-    })
+    with_playback_timing(
+        &library_state,
+        &playback_state,
+        &transport_state,
+        |player, transport, map, end| {
+            player.seek_if_current(position_beat, map, end)?;
+            transport.seek(position_beat, end)
+        },
+    )
 }
 
 /// Ce qu'un tap corrigé propose. L'utilisateur reste maître de l'appliquer :
@@ -1866,16 +1736,27 @@ async fn refine_tapped_tempo(
         );
     }
 
-    let path = {
-        let library = library_state
+    let shared = Arc::clone(library_state.inner());
+    let (path, ticket) = {
+        let library = shared
             .lock()
-            .map_err(|_| "The library is in an invalid state.".to_owned())?;
-        library.track_path(id)?
+            .map_err(|_| "The library is in an invalid state.")?;
+        (
+            library.track_path(id)?,
+            jobs::Ticket::start(&library.connection, "snap", id)?,
+        )
     };
     let models = beat_analysis_resources(&app)?;
-
     tauri::async_runtime::spawn_blocking(move || {
-        let analysis = analyze_audio_near(std::path::Path::new(&path), tapped_bpm, &models)?;
+        let path = Path::new(&path);
+        let stamp = jobs::SourceStamp::read(path)?;
+        let analysis = analyze_audio_near(path, tapped_bpm, &models)?;
+        let library = shared
+            .lock()
+            .map_err(|_| "The library is in an invalid state.")?;
+        if !ticket.take(&library.connection)? || !stamp.matches(path) {
+            return Err("The track changed during Snap. Please try again.".to_owned());
+        }
         let first_beat_ms = snap_manual_downbeat(anchor_ms, analysis.bpm, analysis.first_beat_ms);
         Ok(TempoSuggestion {
             bpm: analysis.bpm,
@@ -1890,29 +1771,23 @@ async fn refine_tapped_tempo(
 #[tauri::command]
 async fn analyze_library_tracks(
     ids: Vec<i64>,
+    request_id: String,
     app: tauri::AppHandle,
     library_state: State<'_, LibraryState>,
     analysis_state: State<'_, AnalysisState>,
 ) -> Result<AnalysisBatchResult, String> {
-    let models = beat_analysis_resources(&app)?;
-    if analysis_state
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("A BPM analysis is already running.".to_owned());
-    }
-
+    let worker = Arc::clone(analysis_state.inner());
     let library = Arc::clone(library_state.inner());
-    let analysis_flag = Arc::clone(analysis_state.inner());
-    let reporter = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        run_analysis_batch(&library, &ids, &models, &reporter)
+    let targets = library
+        .lock()
+        .map_err(|_| "The library is in an invalid state.")?
+        .analysis_targets(&ids)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let models = beat_analysis_resources(&app)?;
+        run_analysis_batch(&library, &worker, targets, &models, &app, &request_id)
     })
     .await
-    .map_err(|error| format!("The BPM analysis was interrupted: {error}"));
-    analysis_flag.store(false, Ordering::SeqCst);
-
-    result?
+    .map_err(|error| format!("The BPM analysis was interrupted: {error}"))?
 }
 
 #[tauri::command]
@@ -1920,138 +1795,114 @@ async fn backfill_library_waveforms(
     library_state: State<'_, LibraryState>,
     analysis_state: State<'_, AnalysisState>,
 ) -> Result<usize, String> {
-    if analysis_state
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(0);
-    }
-
+    let worker = Arc::clone(analysis_state.inner());
     let library = Arc::clone(library_state.inner());
-    let analysis_flag = Arc::clone(analysis_state.inner());
-    let result = tauri::async_runtime::spawn_blocking(move || run_waveform_backfill(&library))
-        .await
-        .map_err(|error| format!("Preparing the waveforms was interrupted: {error}"));
-    analysis_flag.store(false, Ordering::SeqCst);
-
-    result?
-}
-
-fn run_waveform_backfill(library_state: &LibraryState) -> Result<usize, String> {
-    let targets = library_state
+    let targets = library
         .lock()
-        .map_err(|_| "The library is in an invalid state.".to_owned())?
+        .map_err(|_| "The library is in an invalid state.")?
         .library_waveform_targets()?;
-    let mut saved_count = 0;
-
-    for target in targets {
-        let Ok(waveform) = analyze_waveform(&target.file_path) else {
-            continue;
-        };
-        library_state
-            .lock()
-            .map_err(|_| "The library is in an invalid state.".to_owned())?
-            .save_waveform(target.id, &waveform)?;
-        saved_count += 1;
-    }
-
-    Ok(saved_count)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut saved_count = 0;
+        for target in targets {
+            let slot = worker.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending_track_job(&library, &target)? {
+                continue;
+            }
+            let Ok(source) = jobs::SourceStamp::read(&target.file_path) else {
+                continue;
+            };
+            let Ok(waveform) = analyze_waveform(&target.file_path) else {
+                continue;
+            };
+            drop(slot);
+            if library
+                .lock()
+                .map_err(|_| "The library is in an invalid state.")?
+                .finish_waveform(&target, &source, &waveform)?
+            {
+                saved_count += 1;
+            }
+        }
+        Ok(saved_count)
+    })
+    .await
+    .map_err(|error| format!("Preparing the waveforms was interrupted: {error}"))?
 }
 
-/// Ce qui part vers l'interface dès qu'une piste est passée.
-///
-/// La rangée entière, pas seulement le tempo : l'interface remplace la sienne
-/// par celle-ci, et une mise à jour partielle l'obligerait à savoir lesquels de
-/// ses champs sont désormais périmés.
+fn pending_track_job(
+    library: &LibraryState,
+    target: &library::AnalysisTarget,
+) -> Result<bool, String> {
+    let store = library
+        .lock()
+        .map_err(|_| "The library is in an invalid state.")?;
+    target.ticket.current(&store.connection)
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AnalysisProgress {
+    request_id: String,
     track: LibraryTrack,
-    /// Combien de pistes du lot sont passées, celle-ci comprise.
     done: usize,
     total: usize,
 }
 
 fn run_analysis_batch(
     library_state: &LibraryState,
-    ids: &[i64],
+    worker: &AnalysisState,
+    targets: Vec<library::AnalysisTarget>,
     models: &BeatModelPaths,
     reporter: &tauri::AppHandle,
+    request_id: &str,
 ) -> Result<AnalysisBatchResult, String> {
-    let targets = {
-        let library = library_state
-            .lock()
-            .map_err(|_| "The library is in an invalid state.".to_owned())?;
-        library.analysis_targets(ids)?
-    };
     let total = targets.len();
+    let mut analyzer = BatchAnalyzer::new(models);
     let mut analyzed_count = 0;
     let mut failed_count = 0;
-
     for (index, target) in targets.into_iter().enumerate() {
-        {
-            let mut library = library_state
-                .lock()
-                .map_err(|_| "The library is in an invalid state.".to_owned())?;
-            library.mark_analysis_running(target.id)?;
+        let slot = worker.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending_track_job(library_state, &target)? {
+            continue;
         }
-
-        match analyze_audio(&target.file_path, models) {
-            Ok(analysis) => {
-                let mut library = library_state
-                    .lock()
-                    .map_err(|_| "The library is in an invalid state.".to_owned())?;
-                library.save_analysis(target.id, &analysis)?;
-                analyzed_count += 1;
-            }
-            Err(error) => {
-                let library = library_state
-                    .lock()
-                    .map_err(|_| "The library is in an invalid state.".to_owned())?;
-                library.mark_analysis_error(target.id, &error)?;
-                failed_count += 1;
-            }
+        let source = jobs::SourceStamp::read(&target.file_path);
+        let result = source
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|_| analyzer.analyze(&target.file_path, None));
+        drop(slot);
+        let mut library = library_state
+            .lock()
+            .map_err(|_| "The library is in an invalid state.")?;
+        match library.finish_analysis(&target, source.as_ref().ok(), result)? {
+            Some(true) => analyzed_count += 1,
+            Some(false) => failed_count += 1,
+            None => continue,
         }
-
-        // La piste part maintenant, pas à la fin du lot. Le tracker appris met
-        // plusieurs secondes par morceau : sur un dossier entier, l'ancienne
-        // version laissait l'interface figée assez longtemps pour qu'on la
-        // croie plantée. L'échec compte autant que la réussite — une piste qui
-        // n'a pas pu être analysée doit cesser d'afficher « Analyzing... ».
-        //
-        // Une émission perdue ne casse rien : le lot renvoie la liste complète
-        // en terminant, qui fait autorité. C'est pourquoi l'erreur est ignorée
-        // plutôt que d'interrompre une analyse en cours.
-        emit_analysis_progress(library_state, reporter, target.id, index + 1, total);
+        let track = library.track(target.id)?;
+        drop(library);
+        if let Some(track) = track {
+            let _ = reporter.emit(
+                "analysis-track",
+                AnalysisProgress {
+                    request_id: request_id.to_owned(),
+                    track,
+                    done: index + 1,
+                    total,
+                },
+            );
+        }
     }
-
     let tracks = library_state
         .lock()
-        .map_err(|_| "The library is in an invalid state.".to_owned())?
+        .map_err(|_| "The library is in an invalid state.")?
         .list_tracks()?;
-
     Ok(AnalysisBatchResult {
         tracks,
         analyzed_count,
         failed_count,
+        skipped_count: total - analyzed_count - failed_count,
     })
-}
-
-fn emit_analysis_progress(
-    library_state: &LibraryState,
-    reporter: &tauri::AppHandle,
-    id: i64,
-    done: usize,
-    total: usize,
-) {
-    let Ok(library) = library_state.lock() else {
-        return;
-    };
-    let Ok(Some(track)) = library.track(id) else {
-        return;
-    };
-    drop(library);
-    let _ = reporter.emit("analysis-track", AnalysisProgress { track, done, total });
 }
 
 /// The bundle identifiers this application shipped under before it became
@@ -2262,15 +2113,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        // Le ménage à la fermeture, et **seulement** celui-là : les fichiers
-        // vers lesquels plus aucune ligne ne pointe. « Inutilisé dans la
-        // séquence » se déciderait sur l'état courant, et une erreur de
-        // jugement au moment où l'on ferme — quand personne ne regarde et
-        // qu'aucune annulation n'est possible — coûterait des minutes de
-        // séparation. « Non référencé » est vrai par construction.
-        //
-        // Un échec ne retarde pas la fermeture : au pire il reste des fichiers,
-        // et le lancement suivant repassera.
+        // L'historique meurt avec la fenêtre. Après libération de ses lignes,
+        // seuls les WAV du brouillon courant peuvent être candidats au ménage.
         .on_window_event(|window, event| {
             if !matches!(event, tauri::WindowEvent::Destroyed) {
                 return;
@@ -2284,22 +2128,17 @@ pub fn run() {
             };
             let Ok(library) = library.lock() else { return };
             let Ok(media) = media.lock() else { return };
-            // L'attente se vide **avant** le balayage, et dans cet ordre.
-            //
-            // Elle garde les médias des clips supprimés le temps qu'on puisse
-            // annuler; or cet historique vit dans l'interface et meurt avec la
-            // fenêtre qu'on est en train de fermer. Plus rien ne pourra les
-            // réclamer, donc les libérer ici est exactement le bon moment — et
-            // le balayage qui suit récupère la place dans la foulée.
             let _ = library
                 .connection
                 .execute_batch("DELETE FROM removed_clip_stems; DELETE FROM removed_clip_bakes;");
-            let _ = media::sweep_orphans(&library.connection, &media.root);
+            if media_history::clear(&library.connection).is_ok() {
+                let _ = media::sweep_orphans(&library.connection, &media.root, &media.project);
+            }
         })
         .manage(Arc::new(Mutex::new(PreviewEngine::default())))
         .manage(Arc::new(Mutex::new(TimelineTransport::default())))
         .manage(Arc::new(Mutex::new(TimelinePlaybackEngine::default())))
-        .manage(Arc::new(AtomicBool::new(false)))
+        .manage(Arc::new(Mutex::new(())))
         .setup(|app| {
             let data_directory = app.path().app_data_dir().map_err(|error| {
                 io::Error::other(format!("The data folder cannot be reached: {error}"))
@@ -2326,7 +2165,7 @@ pub fn run() {
 
             app.manage(Arc::new(Mutex::new(MediaLocation {
                 root,
-                project: media::SCRATCH_PROJECT.to_owned(),
+                project: media::MediaProject::draft(),
             })));
 
             // L'inspecteur, seulement s'il est demandé.
@@ -2366,6 +2205,7 @@ pub fn run() {
             backfill_library_waveforms,
             bounce_mix,
             save_project,
+            pack_project,
             load_project,
             timeline_snapshot,
             add_timeline_clip,
@@ -2409,6 +2249,7 @@ pub fn run() {
             clear_timeline,
             clear_library_and_timeline,
             restore_timeline_snapshot,
+            release_history_media,
             timeline_transport_snapshot,
             play_timeline,
             pause_timeline,

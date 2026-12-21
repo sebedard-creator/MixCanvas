@@ -1,3 +1,5 @@
+mod bake_automation;
+
 use std::{collections::HashSet, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -62,7 +64,7 @@ const FILTER_BUBBLE_MAX_SAMPLES: f64 = 512.0;
 /// `src/lib/filterShape.ts` so React draws the curve the engine plays.
 const FILTER_BUBBLE_BYPASS_EPSILON_BEATS: f64 = 0.01;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipEqSettings {
     pub high_pass_hz: f64,
@@ -115,7 +117,7 @@ pub struct TimelineSnapshot {
     pub delay_nodes: Vec<TimelineReverbNode>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineVolumeNode {
     pub id: i64,
@@ -127,7 +129,7 @@ pub struct TimelineVolumeNode {
 
 /// Un point de panoramique. `value` va de âˆ’1 (gauche) Ã  +1 (droite), 0 au
 /// centre â€” la mÃªme convention bipolaire que les nÅ“uds de filtre.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelinePanNode {
     pub id: i64,
@@ -137,7 +139,7 @@ pub struct TimelinePanNode {
     pub draw_group_id: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineDrawGroup {
     pub id: i64,
@@ -149,7 +151,7 @@ pub struct TimelineDrawGroup {
     pub period: f64,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineFilterNode {
     pub id: i64,
@@ -223,6 +225,7 @@ pub struct TimelineLane {
 #[serde(rename_all = "camelCase")]
 pub struct TimelineClip {
     pub id: i64,
+    pub(crate) media_revision: String,
     pub library_track_id: i64,
     pub file_name: String,
     pub file_path: String,
@@ -342,9 +345,11 @@ pub(crate) struct TimelineRenderPlan {
     pub delay_nodes: Vec<TimelineReverbNode>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TimelineRenderClip {
     pub id: i64,
+    /// Une tranche déjà imprimée se relit à gain unitaire, centre stéréo intact.
+    pub printed_stereo: bool,
     pub lane: i64,
     pub file_path: String,
     pub source_bpm: f64,
@@ -487,7 +492,7 @@ fn clip_geometry_at(
         "SELECT tracks.tempo_matching_enabled, COALESCE(tracks.manual_bpm, tracks.bpm),
                 CASE WHEN clips.looping THEN clips.loop_lead_beats ELSE 0 END,
                 CASE WHEN clips.looping THEN clips.loop_tail_beats ELSE 0 END
-         FROM timeline_clips AS clips JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+         FROM timeline_clips AS clips JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
          WHERE clips.id = ?1", [clip_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     ).map_err(database_read_error)?;
     geometry.visual_start_beat -= lead;
@@ -508,7 +513,7 @@ fn clip_minimum_anchor(
     let (enabled, bpm, lead): (bool, f64, f64) = connection.query_row(
         "SELECT tracks.tempo_matching_enabled, COALESCE(tracks.manual_bpm, tracks.bpm),
                 CASE WHEN clips.looping THEN clips.loop_lead_beats ELSE 0 END
-         FROM timeline_clips AS clips JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+         FROM timeline_clips AS clips JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
          WHERE clips.id = ?1", [clip_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     ).map_err(database_read_error)?;
     let offset = (pre_roll - trim_start + lead).max(0.0);
@@ -520,6 +525,11 @@ fn clip_minimum_anchor(
 }
 
 pub fn snapshot(connection: &Connection) -> Result<TimelineSnapshot, String> {
+    snapshot_with_tempo(connection).map(|(snapshot, _)| snapshot)
+}
+
+fn snapshot_with_tempo(connection: &Connection) -> Result<(TimelineSnapshot, TempoMap), String> {
+    crate::media_history::capture(connection)?;
     let ProjectSettings {
         project_bpm,
         limiter_enabled,
@@ -578,9 +588,10 @@ pub fn snapshot(connection: &Connection) -> Result<TimelineSnapshot, String> {
                     EXISTS(SELECT 1 FROM clip_stems
                            WHERE clip_stems.clip_id = clips.id
                              AND clip_stems.from_bake = 1),
-                    tracks.tempo_matching_enabled
+                    tracks.tempo_matching_enabled, history.revision
              FROM timeline_clips AS clips
-             JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+             JOIN live_history AS history ON history.clip_id = clips.id
+             JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
              LEFT JOIN track_waveforms AS waveforms ON waveforms.track_id = tracks.id
              LEFT JOIN clip_bakes AS bakes ON bakes.clip_id = clips.id
              LEFT JOIN clip_stems AS bake_stems
@@ -631,6 +642,7 @@ pub fn snapshot(connection: &Connection) -> Result<TimelineSnapshot, String> {
                 row.get::<_, i64>(30)? != 0,
                 row.get::<_, i64>(31)? != 0,
                 row.get::<_, bool>(32)?,
+                row.get::<_, String>(33)?,
             ))
         })
         .map_err(database_read_error)?;
@@ -671,6 +683,7 @@ pub fn snapshot(connection: &Connection) -> Result<TimelineSnapshot, String> {
             ducks_under_key,
             has_bake_stems,
             tempo_matching_enabled,
+            media_revision,
         ) = row.map_err(database_read_error)?;
         let geometry = clip_geometry(
             duration_ms,
@@ -696,6 +709,7 @@ pub fn snapshot(connection: &Connection) -> Result<TimelineSnapshot, String> {
 
         clips.push(TimelineClip {
             id,
+            media_revision,
             library_track_id,
             file_name,
             is_missing: !Path::new(&file_path).is_file(),
@@ -737,8 +751,7 @@ pub fn snapshot(connection: &Connection) -> Result<TimelineSnapshot, String> {
         });
     }
 
-    let tempo_points = tempo_points_for_clips(project_bpm, &clips)?;
-    let tempo_map = TempoMap::new(project_bpm, tempo_points.clone())?;
+    let tempo_map = tempo_map_for_clips(project_bpm, &clips)?;
     for clip in &mut clips {
         if !clip.tempo_matching_enabled
             && !clip.needs_analysis
@@ -766,11 +779,11 @@ pub fn snapshot(connection: &Connection) -> Result<TimelineSnapshot, String> {
     let flanger_nodes = effect_nodes(connection, PlayedEffect::Flanger)?;
     let bitcrush_nodes = effect_nodes(connection, PlayedEffect::Bitcrush)?;
     let delay_nodes = effect_nodes(connection, PlayedEffect::Delay)?;
-    Ok(TimelineSnapshot {
+    let snapshot = TimelineSnapshot {
         project_bpm,
         limiter_enabled,
         compressor_enabled,
-        tempo_points,
+        tempo_points: tempo_map.points().to_vec(),
         lanes,
         clips,
         volume_nodes,
@@ -781,7 +794,8 @@ pub fn snapshot(connection: &Connection) -> Result<TimelineSnapshot, String> {
         flanger_nodes,
         bitcrush_nodes,
         delay_nodes,
-    })
+    };
+    Ok((snapshot, tempo_map))
 }
 
 struct ProjectSettings {
@@ -1080,7 +1094,7 @@ fn timing_rows(connection: &Connection) -> Result<Vec<TimingRow>, String> {
                     clips.trim_start_beats, clips.trim_end_beats,
                     tracks.tempo_matching_enabled, clips.looping, clips.loop_lead_beats, clips.loop_tail_beats
              FROM timeline_clips AS clips
-             JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+             JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
              ORDER BY clips.anchor_beat, clips.id",
         )
         .map_err(database_read_error)?;
@@ -1173,8 +1187,7 @@ pub fn project_timing(connection: &Connection) -> Result<(TempoMap, f64), String
 }
 
 pub(crate) fn render_plan(connection: &Connection) -> Result<TimelineRenderPlan, String> {
-    let timeline = snapshot(connection)?;
-    let tempo_map = TempoMap::new(timeline.project_bpm, timeline.tempo_points.clone())?;
+    let (timeline, tempo_map) = snapshot_with_tempo(connection)?;
     if timeline.clips.is_empty() {
         return Err("Add at least one clip before starting the timeline.".to_owned());
     }
@@ -1183,6 +1196,12 @@ pub(crate) fn render_plan(connection: &Connection) -> Result<TimelineRenderPlan,
     let mut clips = Vec::with_capacity(timeline.clips.len());
     let mut end_beat = 0.0_f64;
     for clip in timeline.clips {
+        // Mute retire la voix, pas sa place sur la grille. Le transport
+        // compte aussi ces clips, même si aucun média ne doit être ouvert.
+        end_beat = end_beat.max(clip.visual_end_beat);
+        if clip.muted {
+            continue;
+        }
         if clip.is_missing {
             return Err(format!(
                 "{} is missing. Put the file back before playing the timeline.",
@@ -1202,20 +1221,10 @@ pub(crate) fn render_plan(connection: &Connection) -> Result<TimelineRenderPlan,
             )
         })?;
 
-        end_beat = end_beat.max(clip.visual_end_beat);
-        // Coupé : il ne va pas au moteur, donc ni décodeur ouvert ni cycle
-        // dépensé pour du silence. Mais la longueur juste au-dessus a déjà été
-        // prise, et c'est voulu : `project_timing` compte tous les clips,
-        // coupés compris. Si le plan s'arrêtait plus tôt, les deux cartes de
-        // tempo cesseraient de concorder et le transport perdrait
-        // silencieusement le suivi des éditions en cours de lecture.
-        if clip.muted {
-            continue;
-        }
         // Le clip lit son stem s'il en joue un. Les fichiers sÃ©parÃ©s Ã©tant
         // alignÃ©s Ã  l'Ã©chantillon prÃ¨s sur l'original, tout ce qui a Ã©tÃ© rÃ©glÃ©
         // dessus â€” ancre, rognage, grille, automation â€” reste valable.
-        let (file_path, stem_from_ms) =
+        let (file_path, stem_from_ms, printed_stereo) =
             clip_audio_source(connection, clip.id, &clip.stem, &clip.file_path);
         // Le stem ne couvre que la fenÃªtre du clip, donc tout ce qui s'y lit
         // est dÃ©calÃ© de ce que la fenÃªtre a coupÃ©.
@@ -1278,6 +1287,7 @@ pub(crate) fn render_plan(connection: &Connection) -> Result<TimelineRenderPlan,
             };
             clips.push(TimelineRenderClip {
                 id: clip.id,
+                printed_stereo,
                 lane: clip.lane,
                 file_path: file_path.clone(),
                 source_bpm,
@@ -1313,10 +1323,7 @@ pub(crate) fn render_plan(connection: &Connection) -> Result<TimelineRenderPlan,
     })
 }
 
-fn tempo_points_for_clips(
-    project_bpm: f64,
-    clips: &[TimelineClip],
-) -> Result<Vec<TempoPoint>, String> {
+fn tempo_map_for_clips(project_bpm: f64, clips: &[TimelineClip]) -> Result<TempoMap, String> {
     // Same targets, same filter and same column as `tempo_targets`, so the map
     // the engine renders from and the map the transport polls stay identical.
     let targets = clips
@@ -1327,7 +1334,7 @@ fn tempo_points_for_clips(
                 .map(|bpm| TempoPoint::clip_target(clip.tempo_anchor_beat as f64, bpm, clip.id))
         })
         .collect();
-    Ok(TempoMap::new(project_bpm, targets)?.points().to_vec())
+    TempoMap::new(project_bpm, targets)
 }
 
 pub fn add_clip(
@@ -1342,8 +1349,7 @@ pub fn add_clip(
     }
 
     let pre_roll_beats = beats_for_milliseconds(source.first_beat_ms, source.bpm);
-    let current = snapshot(connection)?;
-    let map = TempoMap::new(current.project_bpm, current.tempo_points.clone())?;
+    let (current, map) = snapshot_with_tempo(connection)?;
     let minimum_anchor = if source.tempo_matching_enabled {
         minimum_anchor_beat(pre_roll_beats, 0.0)
     } else {
@@ -1738,13 +1744,11 @@ fn shift_nodes_after(
             (Some(previous), Some(next)) if next.0 > previous.0 => {
                 let mix = ((from_beat - previous.0) / (next.0 - previous.0))
                     .powf(2_f64.powf((previous.2 * 2.0).clamp(-2.0, 2.0)));
-                let floor = if column == "gain_db" { -60.0 } else { 0.0 };
-                let value = previous.1.unwrap_or(floor)
-                    + (next.1.unwrap_or(floor) - previous.1.unwrap_or(floor)) * mix;
-                if column == "gain_db" && value <= -59.95 {
-                    None
+                if column == "gain_db" {
+                    volume_segment_db(previous.1, next.1, mix).filter(|db| *db > -59.95)
                 } else {
-                    Some(value)
+                    let start = previous.1.unwrap_or(0.0);
+                    Some(start + (next.1.unwrap_or(0.0) - start) * mix)
                 }
             }
             (Some(previous), _) => previous.1,
@@ -1830,6 +1834,7 @@ fn move_bake_automation(
                 *beat += delta;
                 validate_restored_beat(*beat)?;
             }
+            removed.shift_draws(delta)?;
         }
         let stored = serde_json::to_string(&removed).map_err(|error| error.to_string())?;
         transaction
@@ -2076,7 +2081,7 @@ pub fn move_clip(
                     clips.trim_start_beats,
                     clips.trim_end_beats
              FROM timeline_clips AS clips
-             JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+             JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
              WHERE clips.id = ?1",
             [clip_id],
             |row| {
@@ -2186,7 +2191,7 @@ pub fn move_clip(
     move_bake_automation(
         &transaction,
         clip_id,
-        (anchor_beat - old_anchor_beat) as f64,
+        new_geometry.visual_start_beat - old_geometry.visual_start_beat,
         requested_lane,
     )?;
     transaction
@@ -2420,7 +2425,7 @@ pub(crate) fn clip_audio_source(
     clip_id: i64,
     stem: &str,
     original: &str,
-) -> (String, f64) {
+) -> (String, f64, bool) {
     // Un clip cuit joue son fichier cuit, qui porte déjà son égalisation, son
     // automation et le stem qui tournait au moment de la cuisson — sauf si on
     // a séparé **ce fichier-là** depuis. Ce stem descend du bake : c'est le
@@ -2431,17 +2436,20 @@ pub(crate) fn clip_audio_source(
     // et pouvait lancer deux minutes de séparation dont le résultat n'était
     // jamais lu. Un stem tiré de la source ne réparerait rien ici : il n'a pas
     // les effets cuits.
-    if let Some(baked) = baked_audio_source(connection, clip_id) {
-        if stem == "full" {
-            return baked;
+    if let Some((path, offset, printed)) = bake_playback(connection, clip_id) {
+        if stem != "full"
+            && let Some((voice, from)) = stem_audio_source(connection, clip_id, stem, true)
+        {
+            return (voice, from, printed);
         }
-        return stem_audio_source(connection, clip_id, stem, true).unwrap_or(baked);
+        return (path, offset, printed);
     }
-    if stem == "full" {
-        return (original.to_owned(), 0.0);
+    if stem != "full"
+        && let Some((voice, from)) = stem_audio_source(connection, clip_id, stem, false)
+    {
+        return (voice, from, false);
     }
-    stem_audio_source(connection, clip_id, stem, false)
-        .unwrap_or_else(|| (original.to_owned(), 0.0))
+    (original.to_owned(), 0.0, false)
 }
 
 /// Le fichier d'un stem de ce clip, s'il existe et qu'il est toujours là.
@@ -2476,17 +2484,25 @@ fn stem_audio_source(
 /// donc sur le clip sans ses effets. C'est faux Ã  l'oreille, mais audible et
 /// rÃ©parable d'un clic sur `BAKE`; un silence, lui, ne se diagnostique pas.
 pub(crate) fn baked_audio_source(connection: &Connection, clip_id: i64) -> Option<(String, f64)> {
+    bake_playback(connection, clip_id).map(|(path, offset, _)| (path, offset))
+}
+
+fn bake_playback(connection: &Connection, clip_id: i64) -> Option<(String, f64, bool)> {
     connection
         .query_row(
-            "SELECT file_path, source_from_ms FROM clip_bakes WHERE clip_id = ?1",
+            "SELECT file_path, source_from_ms,
+                    CASE WHEN json_valid(removed) THEN json_extract(removed,'$.printed.sourceFromMs') END
+             FROM clip_bakes WHERE clip_id = ?1",
             params![clip_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            |row| {
+                let exact: Option<f64> = row.get(2)?;
+                Ok((row.get::<_, String>(0)?, exact.unwrap_or(row.get::<_, i64>(1)? as f64), exact.is_some()))
+            },
         )
         .optional()
         .ok()
         .flatten()
-        .filter(|(path, _)| Path::new(path).is_file())
-        .map(|(path, from_ms)| (path, from_ms as f64))
+        .filter(|(path, _, _)| Path::new(path).is_file())
 }
 
 /// La tranche de la source qu'un clip fait entendre, en millisecondes.
@@ -2532,7 +2548,7 @@ pub fn set_clip_trim(
                     clips.lane,
                     clips.anchor_beat
              FROM timeline_clips AS clips
-             JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+             JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
              WHERE clips.id = ?1",
             [clip_id],
             |row| {
@@ -2619,7 +2635,7 @@ pub fn move_tempo_point(
                     clips.trim_start_beats,
                     clips.trim_end_beats
              FROM timeline_clips AS clips
-             JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+             JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
              WHERE clips.id = ?1",
             [clip_id],
             |row| {
@@ -2882,72 +2898,6 @@ pub fn clear_effect_range(
     snapshot(connection)
 }
 
-/// Les colonnes que les tables d'attente reprennent, sans `id` ni `created_at`.
-///
-/// L'identifiant est réattribué, et la date de création n'a de sens que pour la
-/// ligne vivante. Tout le reste voyage, waveforms comprises : c'est ce qui
-/// distingue cette conservation d'un simple relevé de chemins.
-const STEM_COLUMNS: &str = "clip_id, kind, file_path, source_from_ms, bucket_count, \
-                            left_min, left_max, left_rms, right_min, right_max, right_rms, from_bake";
-const BAKE_COLUMNS: &str = "clip_id, file_path, source_from_ms, removed, bucket_count, \
-                            left_min, left_max, left_rms, right_min, right_max, right_rms";
-
-/// Met de côté les médias d'un clip qu'on s'apprête à supprimer.
-///
-/// Ils tomberaient par cascade avec lui, et l'instantané d'annulation ne porte
-/// pas de quoi les reconstruire — il ne décrit que ce qui se dessine. Un clip
-/// ressuscité sans eux rejoue sa source, sans les effets qu'on y avait cuits.
-///
-/// `INSERT OR REPLACE` : supprimer deux fois le même clip, en refaisant puis
-/// annulant, ne doit pas buter sur la ligne laissée au tour précédent.
-fn hold_clip_media(transaction: &Transaction<'_>, clip_id: i64) -> Result<(), String> {
-    for (holding, live, columns) in [
-        ("removed_clip_stems", "clip_stems", STEM_COLUMNS),
-        ("removed_clip_bakes", "clip_bakes", BAKE_COLUMNS),
-    ] {
-        transaction
-            .execute(
-                &format!(
-                    "INSERT OR REPLACE INTO {holding} ({columns})
-                     SELECT {columns} FROM {live} WHERE clip_id = ?1"
-                ),
-                [clip_id],
-            )
-            .map_err(database_write_error)?;
-    }
-    Ok(())
-}
-
-/// Rend à un clip réinséré les médias qu'on avait mis de côté.
-///
-/// La restauration réinsère le clip avec **son identifiant d'origine**, donc le
-/// rattachement se fait par ce seul numéro. Les lignes reprises quittent
-/// l'attente : les y laisser ferait revenir une cuisson périmée le jour où on
-/// supprimerait le clip une seconde fois après l'avoir décuit.
-fn return_clip_media(transaction: &Transaction<'_>, clip_id: i64) -> Result<(), String> {
-    for (holding, live, columns) in [
-        ("removed_clip_stems", "clip_stems", STEM_COLUMNS),
-        ("removed_clip_bakes", "clip_bakes", BAKE_COLUMNS),
-    ] {
-        transaction
-            .execute(
-                &format!(
-                    "INSERT OR IGNORE INTO {live} ({columns})
-                     SELECT {columns} FROM {holding} WHERE clip_id = ?1"
-                ),
-                [clip_id],
-            )
-            .map_err(database_write_error)?;
-        transaction
-            .execute(
-                &format!("DELETE FROM {holding} WHERE clip_id = ?1"),
-                [clip_id],
-            )
-            .map_err(database_write_error)?;
-    }
-    Ok(())
-}
-
 pub fn remove_clip(connection: &mut Connection, clip_id: i64) -> Result<TimelineSnapshot, String> {
     let current = snapshot(connection)?;
     let Some(clip) = current.clips.iter().find(|clip| clip.id == clip_id) else {
@@ -2957,8 +2907,6 @@ pub fn remove_clip(connection: &mut Connection, clip_id: i64) -> Result<Timeline
     let (lane, span_start, span_end) = (clip.lane, clip.visual_start_beat, clip.visual_end_beat);
 
     let transaction = connection.transaction().map_err(database_write_error)?;
-    // Avant la suppression, sans quoi la cascade les emporte.
-    hold_clip_media(&transaction, clip_id)?;
     transaction
         .execute("DELETE FROM timeline_clips WHERE id = ?1", [clip_id])
         .map_err(database_write_error)?;
@@ -3614,6 +3562,7 @@ pub fn restore_snapshot(
     validate_restored_snapshot(target)?;
 
     let transaction = connection.transaction().map_err(database_write_error)?;
+    crate::jobs::cancel_all(&transaction)?;
     transaction
         .execute(
             "UPDATE project_settings
@@ -3671,22 +3620,6 @@ pub fn restore_snapshot(
                 params![clip.library_track_id, clip.tempo_matching_enabled],
             )
             .map_err(database_write_error)?;
-        let previous_anchor = transaction
-            .query_row(
-                "SELECT anchor_beat FROM timeline_clips WHERE id = ?1",
-                [clip.id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(database_read_error)?;
-        if let Some(previous_anchor) = previous_anchor {
-            move_bake_automation(
-                &transaction,
-                clip.id,
-                (clip.anchor_beat - previous_anchor) as f64,
-                clip.lane,
-            )?;
-        }
         let eq_json = clip
             .eq_settings
             .as_ref()
@@ -3737,10 +3670,8 @@ pub fn restore_snapshot(
                 ],
             )
             .map_err(database_write_error)?;
-        // Un clip qui revient reprend ses médias, s'il en avait. Sans cela, il
-        // rejouerait sa source — sans les voix séparées qu'on avait rendues, ni
-        // les effets qu'on y avait cuits.
-        return_clip_media(&transaction, clip.id)?;
+        // La révision inclut déjà l'automation enfouie à la bonne position.
+        crate::media_history::restore(&transaction, clip)?;
     }
 
     transaction
@@ -3840,10 +3771,10 @@ pub fn restore_snapshot(
         }
     }
 
-    validate_clip_layout(&transaction)?;
+    let restored = validate_clip_layout(&transaction)?;
     transaction.commit().map_err(database_write_error)?;
 
-    snapshot(connection)
+    Ok(restored)
 }
 
 fn validate_restored_snapshot(target: &TimelineSnapshot) -> Result<(), String> {
@@ -3990,15 +3921,33 @@ pub fn save_clip_eq(
     connection: &Connection,
     clip_id: i64,
     eq_settings: &ClipEqSettings,
-) -> Result<TimelineSnapshot, String> {
+) -> Result<ClipEqSettings, String> {
     let json_str = serde_json::to_string(eq_settings).map_err(|e| e.to_string())?;
-    connection
+    // Confirm the stored settings before committing, without loading every
+    // waveform, clip and automation node on each move of an EQ control.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(database_write_error)?;
+    let changed = transaction
         .execute(
             "UPDATE timeline_clips SET eq_settings = ?1 WHERE id = ?2",
             params![json_str, clip_id],
         )
         .map_err(database_write_error)?;
-    snapshot(connection)
+    if changed == 0 {
+        return Err("This clip is no longer on the timeline.".to_owned());
+    }
+    let stored: String = transaction
+        .query_row(
+            "SELECT eq_settings FROM timeline_clips WHERE id = ?1",
+            [clip_id],
+            |row| row.get(0),
+        )
+        .map_err(database_read_error)?;
+    let updated = serde_json::from_str::<ClipEqSettings>(&stored)
+        .map_err(|error| format!("Could not confirm the saved clip EQ: {error}"))?;
+    transaction.commit().map_err(database_write_error)?;
+    Ok(updated)
 }
 
 pub fn split_timeline_clip(
@@ -4006,49 +3955,44 @@ pub fn split_timeline_clip(
     clip_id: i64,
     split_beat: f64,
 ) -> Result<TimelineSnapshot, String> {
-    let current_clip = connection
+    let (
+        anchor_beat,
+        tempo_anchor_beat,
+        target_bpm,
+        trim_start,
+        trim_end,
+        duration_ms,
+        bpm,
+        first_beat_ms,
+        enabled,
+    ) = connection
         .query_row(
-            "SELECT clips.library_track_id, clips.lane, clips.anchor_beat,
-                    clips.tempo_anchor_beat, clips.eq_settings,
-                    clips.trim_start_beats, clips.trim_end_beats,
-                    tracks.duration_ms,
+            "SELECT clips.anchor_beat, clips.tempo_anchor_beat, clips.tempo_target_bpm,
+                    clips.trim_start_beats, clips.trim_end_beats, tracks.duration_ms,
                     COALESCE(tracks.manual_bpm, tracks.bpm),
-                    COALESCE(tracks.manual_first_beat_ms, tracks.first_beat_ms)
+                    COALESCE(tracks.manual_first_beat_ms, tracks.first_beat_ms),
+                    tracks.tempo_matching_enabled
              FROM timeline_clips AS clips
-             JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+             JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
              WHERE clips.id = ?1",
             [clip_id],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, f64>(5)?,
-                    row.get::<_, f64>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<f64>>(8)?,
-                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<f64>>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<f64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, bool>(8)?,
                 ))
             },
         )
         .optional()
         .map_err(database_read_error)?
         .ok_or_else(|| "The clip to split no longer exists.".to_owned())?;
-
-    let (
-        library_track_id,
-        lane,
-        anchor_beat,
-        tempo_anchor_beat,
-        eq_settings,
-        trim_start,
-        trim_end,
-        duration_ms,
-        bpm,
-        first_beat_ms,
-    ) = current_clip;
 
     let geometry = clip_geometry_at(
         connection,
@@ -4086,55 +4030,76 @@ pub fn split_timeline_clip(
         return Err("Invalid split point: the playhead has to be inside the clip.".to_owned());
     }
 
-    let enabled: bool = connection.query_row("SELECT tracks.tempo_matching_enabled FROM timeline_clips AS clips JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id WHERE clips.id = ?1", [clip_id], |row| row.get(0)).map_err(database_read_error)?;
+    let (map, _) = project_timing(connection)?;
     let offset_beats = if enabled {
         split_beat - geometry.visual_start_beat
     } else {
-        let (map, _) = project_timing(connection)?;
         (map.seconds_at_beat(split_beat) - map.seconds_at_beat(geometry.visual_start_beat))
             * bpm.unwrap_or(120.0)
             / 60.0
     };
     let new_left_trim_end = trim_end + (geometry.duration_beats - offset_beats);
     let new_right_trim_start = trim_start + offset_beats;
-    let right_tempo_anchor_beat = tempo_anchor_beat.max(split_beat.round() as i64);
 
-    // Shortening the original clip and creating its right half must land
-    // together: a partial split would silently drop the tail of the audio.
+    // Each matched half gets a marker. Sample the pre-split ramp instead of
+    // pulling the mix towards the track's native BPM in the middle of a fade.
+    let cut = split_beat as i64;
+    let on_curve = |beat: i64| {
+        let value = map.bpm_at_beat(beat as f64);
+        (Some(value) != bpm).then_some(value)
+    };
+    // When markers coincide the highest clip id wins. Never transfer a
+    // hidden marker to the newly inserted row: it would become audible.
+    let active = map.points().iter().any(|p| p.clip_id == Some(clip_id));
+    let occupied = |beat: i64| {
+        let points = map.points();
+        points
+            .binary_search_by(|p| p.beat.total_cmp(&(beat as f64)))
+            .is_ok_and(|index| points[index].clip_id.is_some())
+    };
+    let original = (tempo_anchor_beat, target_bpm);
+    let ((left_anchor, left_target), (right_anchor, right_target)) = if !enabled {
+        (original, (tempo_anchor_beat.max(cut), None))
+    } else if tempo_anchor_beat < cut || !active {
+        let last = geometry.visual_end_beat.floor() as i64;
+        let right = (cut..=last).find(|&beat| !occupied(beat)).unwrap_or(cut);
+        (original, (right, on_curve(right)))
+    } else {
+        // A marker on the cut belongs to the right. Prefer a free beat
+        // inside the left half so the two controls stay independent.
+        let first = geometry.visual_start_beat.ceil() as i64;
+        let left = (first..=cut)
+            .rev()
+            .find(|&beat| !occupied(beat))
+            .unwrap_or(cut);
+        ((left, on_curve(left)), original)
+    };
+
+    // Muting and receiving ducking are per clip. The exclusive sidechain
+    // key stays on the original (left) row. Read the original trim before
+    // shortening it so the new half inherits the correct source endpoint.
     let transaction = connection.transaction().map_err(database_write_error)?;
     transaction
         .execute(
-            "UPDATE timeline_clips SET trim_end_beats = ?1 WHERE id = ?2",
-            params![new_left_trim_end, clip_id],
+            "INSERT INTO timeline_clips
+             (library_track_id, lane, anchor_beat, tempo_anchor_beat, tempo_target_bpm,
+              eq_settings, trim_start_beats, trim_end_beats, stem, ducks_under_key, muted)
+             SELECT library_track_id, lane, anchor_beat, ?2, ?3,
+                    eq_settings, ?4, trim_end_beats, stem, ducks_under_key, muted
+             FROM timeline_clips WHERE id = ?1",
+            params![clip_id, right_anchor, right_target, new_right_trim_start],
         )
         .map_err(database_write_error)?;
+    let right_id = transaction.last_insert_rowid();
     transaction
         .execute(
-            "INSERT INTO timeline_clips (library_track_id, lane, anchor_beat, tempo_anchor_beat, eq_settings, trim_start_beats, trim_end_beats, stem, ducks_under_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                     (SELECT stem FROM timeline_clips WHERE id = ?8),
-                     (SELECT ducks_under_key FROM timeline_clips WHERE id = ?8))",
-            params![
-                library_track_id,
-                lane,
-                anchor_beat,
-                right_tempo_anchor_beat,
-                eq_settings,
-                new_right_trim_start,
-                trim_end,
-                clip_id,
-            ],
+            "UPDATE timeline_clips SET trim_end_beats = ?1, tempo_anchor_beat = ?2,
+                 tempo_target_bpm = ?3 WHERE id = ?4",
+            params![new_left_trim_end, left_anchor, left_target, clip_id],
         )
         .map_err(database_write_error)?;
 
-    // La moitiÃ© droite hÃ©rite des stems de l'originale.
-    //
-    // Les deux viennent de la mÃªme source, et le fichier sÃ©parÃ© couvre dÃ©jÃ
-    // l'Ã©tendue qu'elles se partagent : elles peuvent le dÃ©signer toutes les
-    // deux. Sans cela, la nouvelle moitiÃ© retombait sur le morceau complet â€” et
-    // comme le clip garde sa touche allumÃ©e, l'affichage et le son se
-    // contredisaient.
-    let right_id = transaction.last_insert_rowid();
+    // Both halves can reference the same stem files.
     transaction
         .execute(
             "INSERT INTO clip_stems
@@ -4147,15 +4112,8 @@ pub fn split_timeline_clip(
         )
         .map_err(database_write_error)?;
 
-    // Et de la cuisson, pour la mÃªme raison : le fichier cuit couvre l'Ã©tendue
-    // que les deux moitiÃ©s se partagent, avec la mÃªme origine dans la source.
-    // Sans cela, la moitiÃ© droite repartait de l'original â€” donc sans les effets
-    // qu'on venait d'y cuire, en gardant sa touche allumÃ©e.
-    //
-    // `removed` est recopiÃ©e telle quelle : dÃ©cuire l'une ou l'autre rend la
-    // mÃªme automation, ce qui est bien ce qu'on veut, puisqu'elle appartenait Ã
-    // la voie et non Ã  la moitiÃ©.
-    transaction
+    // Les deux moitiés partagent le WAV, jamais la plage à restaurer.
+    let copied = transaction
         .execute(
             "INSERT INTO clip_bakes
              (clip_id, file_path, source_from_ms, removed, bucket_count,
@@ -4166,10 +4124,13 @@ pub fn split_timeline_clip(
             params![right_id, clip_id],
         )
         .map_err(database_write_error)?;
-    validate_clip_layout(&transaction)?;
+    if copied != 0 {
+        bake_automation::split(&transaction, clip_id, right_id, split_beat)?;
+    }
+    let split = validate_clip_layout(&transaction)?;
     transaction.commit().map_err(database_write_error)?;
 
-    snapshot(connection)
+    Ok(split)
 }
 
 /// Duplique un clip sans rien écraser.
@@ -4214,7 +4175,7 @@ pub fn duplicate_clip(
                     COALESCE(tracks.manual_bpm, tracks.bpm),
                     COALESCE(tracks.manual_first_beat_ms, tracks.first_beat_ms)
              FROM timeline_clips AS clips
-             JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+             JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
              WHERE clips.id = ?1",
             [clip_id],
             |row| {
@@ -4266,14 +4227,13 @@ pub fn duplicate_clip(
         return Err("This track needs analyzing before it can be duplicated.".to_owned());
     }
 
-    let current = snapshot(connection)?;
+    let (current, map) = snapshot_with_tempo(connection)?;
     let minimum = clip_minimum_anchor(connection, clip_id, geometry.pre_roll_beats, trim_start)?;
     let enabled = current
         .clips
         .iter()
         .find(|clip| clip.id == clip_id)
         .is_none_or(|clip| clip.tempo_matching_enabled);
-    let map = TempoMap::new(current.project_bpm, current.tempo_points.clone())?;
     let placement = duplicate_placements(&geometry, lane, anchor_beat, minimum)
         .into_iter()
         .find(|(candidate_lane, candidate_anchor)| {
@@ -4353,17 +4313,24 @@ pub fn duplicate_clip(
     // l'originale ferait qu'un UNBAKE sur la copie effacerait l'automation de
     // l'originale pour la réécrire ailleurs — un bouton de retour en arrière
     // qui détruit du travail. La copie porte donc une étendue vide.
-    let has_bake: bool = transaction
+    // Ne lire que les réglages propres au WAV. Une ancienne cuisson peut
+    // ne contenir aucune donnée de voie (même un simple objet vide).
+    let original_bake: Option<Option<String>> = transaction
         .query_row(
-            "SELECT 1 FROM clip_bakes WHERE clip_id = ?1",
+            "SELECT json_extract(removed,'$.printed') FROM clip_bakes WHERE clip_id = ?1",
             params![clip_id],
-            |row| row.get::<_, i64>(0),
+            |row| row.get(0),
         )
         .optional()
-        .map_err(database_read_error)?
-        .is_some();
-    if has_bake {
-        let nothing_removed = serde_json::to_string(&RemovedAutomation::nothing_on(new_lane))
+        .map_err(database_read_error)?;
+    if let Some(printed) = original_bake {
+        let mut copy = RemovedAutomation::nothing_on(new_lane);
+        copy.printed = printed
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| format!("The stored BAKE settings could not be read: {e}"))?;
+        let nothing_removed = serde_json::to_string(&copy)
             .map_err(|error| format!("The removed automation could not be stored: {error}"))?;
         transaction
             .execute(
@@ -4523,6 +4490,17 @@ pub(crate) fn interpolated_pan(nodes: &[TimelinePanNode], lane: i64, beat: f64) 
     }
 }
 
+/// Interpolate the interior of a volume segment. None is −∞, not a
+/// numeric −60 dB. Only a fade with one silent end needs the finite floor.
+#[inline]
+pub(crate) fn volume_segment_db(start: Option<f64>, end: Option<f64>, mix: f64) -> Option<f64> {
+    if start.is_none() && end.is_none() {
+        return None;
+    }
+    let start = start.unwrap_or(-60.0);
+    Some(start + (end.unwrap_or(-60.0) - start) * mix)
+}
+
 fn interpolated_volume_db(nodes: &[TimelineVolumeNode], lane: i64, beat: f64) -> Option<f64> {
     let lane_nodes = nodes
         .iter()
@@ -4542,9 +4520,7 @@ fn interpolated_volume_db(nodes: &[TimelineVolumeNode], lane: i64, beat: f64) ->
                 return next.gain_db;
             }
             let mix = (beat - previous.beat) / span;
-            let previous_db = previous.gain_db.unwrap_or(-60.0);
-            let next_db = next.gain_db.unwrap_or(-60.0);
-            let value = previous_db + (next_db - previous_db) * mix;
+            let value = volume_segment_db(previous.gain_db, next.gain_db, mix)?;
             (value > -59.95).then_some((value * 10.0).round() / 10.0)
         }
         (None, None) => Some(DEFAULT_TRACK_GAIN_DB),
@@ -4557,7 +4533,7 @@ fn source_track(connection: &Connection, id: i64) -> Result<SourceTrack, String>
             "SELECT file_path, duration_ms,
                     COALESCE(manual_bpm, bpm),
                     COALESCE(manual_first_beat_ms, first_beat_ms), tempo_matching_enabled
-             FROM library_tracks
+             FROM session_tracks
              WHERE id = ?1",
             [id],
             |row| {
@@ -4684,7 +4660,7 @@ fn snap_tempo_anchor_beat(requested: f64, minimum: f64, maximum: f64) -> Result<
     Ok(nearest_measure.clamp(minimum_measure, maximum_measure))
 }
 
-fn validate_bpm(bpm: f64) -> Result<(), String> {
+pub(crate) fn validate_bpm(bpm: f64) -> Result<(), String> {
     if !bpm.is_finite() || !(MIN_BPM..=MAX_BPM).contains(&bpm) {
         return Err("The project tempo has to be between 40 and 300 BPM.".to_owned());
     }
@@ -4726,9 +4702,15 @@ const BAKE_MARGIN_MS: f64 = 8_000.0;
 /// C'est ce qui rend l'opÃ©ration rÃ©versible. Sans elle, cuire un effet dans un
 /// fichier serait un aller simple â€” et un bouton dont on ne revient pas finit
 /// par ne plus Ãªtre cliquÃ© du tout.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemovedAutomation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    printed: Option<PrintedStrip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    draws: Vec<bake_automation::SavedDraw>,
+    #[serde(default)]
+    exclusive_end: bool,
     lane: i64,
     from_beat: f64,
     to_beat: f64,
@@ -4737,6 +4719,14 @@ pub(crate) struct RemovedAutomation {
     pan: Vec<(f64, f64)>,
     /// `(temps, valeur, tension)`.
     filter: Vec<(f64, f64, f64)>,
+}
+
+// Absent on legacy bakes: never reinterpret an existing project's mix.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrintedStrip {
+    eq: Option<ClipEqSettings>,
+    source_from_ms: f64,
 }
 
 impl RemovedAutomation {
@@ -4762,6 +4752,12 @@ impl RemovedAutomation {
 /// La lecture et l'Ã©criture sont sÃ©parÃ©es parce que le rendu dure : le verrou
 /// de la bibliothÃ¨que est pris pour prÃ©parer, relÃ¢chÃ© pendant la cuisson, puis
 /// repris pour ranger le rÃ©sultat.
+pub(crate) struct BakeJob {
+    ticket: crate::jobs::Ticket,
+    source: crate::jobs::SourceStamp,
+    pub spec: BakeSpec,
+}
+
 pub(crate) struct BakeSpec {
     pub plan: TimelineRenderPlan,
     /// OÃ¹ commence le fichier cuit dans la source, en millisecondes.
@@ -4783,8 +4779,20 @@ pub(crate) struct BakeSpec {
 ///   cuire dans un clip les appliquerait deux fois.
 /// - **Le sidechain**, qui n'est pas un effet du clip mais une relation avec un
 ///   autre clip â€” lequel peut encore bouger. FigÃ©, il pomperait Ã  contretemps.
-pub(crate) fn prepare_bake(connection: &Connection, clip_id: i64) -> Result<BakeSpec, String> {
-    let timeline = snapshot(connection)?;
+pub(crate) fn prepare_bake(connection: &Connection, clip_id: i64) -> Result<BakeJob, String> {
+    let spec = bake_inputs(connection, clip_id)?;
+    let source =
+        crate::jobs::SourceStamp::read(std::path::Path::new(&spec.plan.clips[0].file_path))?;
+    let ticket = crate::jobs::Ticket::start(connection, "bake", clip_id)?;
+    Ok(BakeJob {
+        ticket,
+        source,
+        spec,
+    })
+}
+
+fn bake_inputs(connection: &Connection, clip_id: i64) -> Result<BakeSpec, String> {
+    let (timeline, global_map) = snapshot_with_tempo(connection)?;
     let clip = timeline
         .clips
         .iter()
@@ -4810,7 +4818,7 @@ pub(crate) fn prepare_bake(connection: &Connection, clip_id: i64) -> Result<Bake
         .query_row(
             "SELECT tracks.duration_ms
              FROM timeline_clips AS clips
-             JOIN library_tracks AS tracks ON tracks.id = clips.library_track_id
+             JOIN session_tracks AS tracks ON tracks.id = clips.library_track_id
              WHERE clips.id = ?1",
             params![clip_id],
             |row| row.get::<_, i64>(0),
@@ -4820,7 +4828,6 @@ pub(crate) fn prepare_bake(connection: &Connection, clip_id: i64) -> Result<Bake
     // Le clip Ã©largi de sa marge, des deux cÃ´tÃ©s. `clip_geometry` recalcule
     // alors une Ã©tendue plus longue qui commence plus tÃ´t â€” c'est elle qu'on
     // rend, et le rognage d'origine s'y retrouvera par simple soustraction.
-    let global_map = TempoMap::new(timeline.project_bpm, timeline.tempo_points.clone())?;
     let bake_anchor = if clip.tempo_matching_enabled {
         clip.anchor_beat
     } else {
@@ -4852,7 +4859,7 @@ pub(crate) fn prepare_bake(connection: &Connection, clip_id: i64) -> Result<Bake
     // La source que le clip joue **aujourd'hui** : son stem, s'il en a choisi
     // un. Cuire l'original alors qu'on entend la voix seule produirait un
     // fichier qui ne ressemble pas Ã  ce qu'on Ã©coutait.
-    let (file_path, stem_from_ms) =
+    let (file_path, stem_from_ms, _) =
         clip_audio_source(connection, clip.id, &clip.stem, &clip.file_path);
     let stem_trim_beats = if stem_from_ms > 0.0 {
         stem_from_ms / beat_ms
@@ -4872,7 +4879,9 @@ pub(crate) fn prepare_bake(connection: &Connection, clip_id: i64) -> Result<Bake
         delay_nodes: Vec::new(),
         compressor_enabled: false,
         clips: vec![TimelineRenderClip {
-            tempo_matching_enabled: true,
+            printed_stereo: false,
+            // Same reading path as playback, but with a constant 1:1 tempo map.
+            tempo_matching_enabled: clip.tempo_matching_enabled,
             id: clip.id,
             lane: clip.lane,
             file_path,
@@ -4887,14 +4896,27 @@ pub(crate) fn prepare_bake(connection: &Connection, clip_id: i64) -> Result<Bake
             ducks_under_key: false,
             eq_settings: clip.eq_settings.clone(),
         }],
-        volume_nodes: timeline.volume_nodes.clone(),
-        pan_nodes: timeline.pan_nodes.clone(),
-        filter_nodes: timeline.filter_nodes.clone(),
+        volume_nodes: timeline
+            .volume_nodes
+            .iter()
+            .filter(|n| n.lane == clip.lane)
+            .copied()
+            .collect(),
+        pan_nodes: timeline
+            .pan_nodes
+            .iter()
+            .filter(|n| n.lane == clip.lane)
+            .copied()
+            .collect(),
+        filter_nodes: timeline
+            .filter_nodes
+            .iter()
+            .filter(|n| n.lane == clip.lane)
+            .copied()
+            .collect(),
     };
 
-    let (removed_start, removed_end) = if clip.tempo_matching_enabled {
-        (geometry.visual_start_beat, geometry.visual_end_beat)
-    } else {
+    if !clip.tempo_matching_enabled {
         let native_beat = |beat: f64| {
             (bake_anchor as f64
                 + (global_map.seconds_at_beat(beat)
@@ -4912,61 +4934,19 @@ pub(crate) fn prepare_bake(connection: &Connection, clip_id: i64) -> Result<Bake
         for node in &mut plan.filter_nodes {
             node.beat = native_beat(node.beat);
         }
-        (
-            free_project_beat(
-                &global_map,
-                clip.anchor_beat as f64,
-                geometry.visual_start_beat - bake_anchor as f64,
-                source_bpm,
-            )
-            .max(0.0),
-            free_project_beat(
-                &global_map,
-                clip.anchor_beat as f64,
-                geometry.visual_end_beat - bake_anchor as f64,
-                source_bpm,
-            ),
-        )
-    };
+    }
+    let source_from_ms = baked_trim_start * beat_ms;
+    // La marge étend le fichier, pas la propriété des nœuds sur la voie.
+    let mut removed = bake_automation::capture(&timeline, clip)?;
+    removed.printed = Some(PrintedStrip {
+        eq: clip.eq_settings.clone(),
+        source_from_ms,
+    });
     Ok(BakeSpec {
-        removed: collect_removed_automation(&timeline, clip.lane, removed_start, removed_end),
-        source_from_ms: baked_trim_start * beat_ms,
+        removed,
+        source_from_ms,
         plan,
     })
-}
-
-/// Ce que la cuisson emportera : l'automation de la voie sur l'Ã©tendue rendue.
-fn collect_removed_automation(
-    timeline: &TimelineSnapshot,
-    lane: i64,
-    from_beat: f64,
-    to_beat: f64,
-) -> RemovedAutomation {
-    let inside =
-        |node_lane: i64, beat: f64| node_lane == lane && beat >= from_beat && beat <= to_beat;
-    RemovedAutomation {
-        lane,
-        from_beat,
-        to_beat,
-        volume: timeline
-            .volume_nodes
-            .iter()
-            .filter(|node| inside(node.lane, node.beat))
-            .map(|node| (node.beat, node.gain_db))
-            .collect(),
-        pan: timeline
-            .pan_nodes
-            .iter()
-            .filter(|node| inside(node.lane, node.beat))
-            .map(|node| (node.beat, node.value))
-            .collect(),
-        filter: timeline
-            .filter_nodes
-            .iter()
-            .filter(|node| inside(node.lane, node.beat))
-            .map(|node| (node.beat, node.value, node.tension))
-            .collect(),
-    }
 }
 
 /// Range le fichier cuit et retire l'automation qu'il contient dÃ©sormais.
@@ -4974,17 +4954,38 @@ fn collect_removed_automation(
 /// Une seule transaction : un enregistrement Ã©crit sans que l'automation parte
 /// donnerait un clip qui joue ses effets deux fois â€” une fois dans le fichier,
 /// une fois par la voie.
-pub fn commit_bake(
+pub(crate) fn commit_bake(
     connection: &mut Connection,
-    clip_id: i64,
+    job: &BakeJob,
     file_path: &str,
-    source_from_ms: f64,
-    removed: &RemovedAutomation,
     waveform: Option<&WaveformPeaks>,
 ) -> Result<TimelineSnapshot, String> {
+    let spec = &job.spec;
+    let plan = &spec.plan;
+    let clip_id = plan.clips[0].id;
+    let transaction = connection.transaction().map_err(database_write_error)?;
+    let stale = "The clip, automation, source or project changed during BAKE. Please try again.";
+    if !job.ticket.take(&transaction)?
+        || !job
+            .source
+            .matches(std::path::Path::new(&plan.clips[0].file_path))
+    {
+        return Err(stale.to_owned());
+    }
+    let now = bake_inputs(&transaction, clip_id)?;
+    if now.plan.clips != plan.clips
+        || now.plan.volume_nodes != plan.volume_nodes
+        || now.plan.pan_nodes != plan.pan_nodes
+        || now.plan.filter_nodes != plan.filter_nodes
+        || now.removed != spec.removed
+        || now.source_from_ms != spec.source_from_ms
+    {
+        return Err(stale.to_owned());
+    }
+    let source_from_ms = spec.source_from_ms;
+    let removed = &spec.removed;
     let serialised = serde_json::to_string(removed)
         .map_err(|error| format!("The removed automation could not be stored: {error}"))?;
-    let transaction = connection.transaction().map_err(database_write_error)?;
 
     let (bucket_count, left_min, left_max, left_rms, right_min, right_max, right_rms) =
         match waveform {
@@ -5000,23 +5001,12 @@ pub fn commit_bake(
             None => (None, None, None, None, None, None, None),
         };
 
-    transaction
+    let inserted = transaction
         .execute(
             "INSERT INTO clip_bakes
              (clip_id, file_path, source_from_ms, removed, bucket_count,
               left_min, left_max, left_rms, right_min, right_max, right_rms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(clip_id) DO UPDATE SET
-                 file_path = excluded.file_path,
-                 source_from_ms = excluded.source_from_ms,
-                 removed = excluded.removed,
-                 bucket_count = excluded.bucket_count,
-                 left_min = excluded.left_min,
-                 left_max = excluded.left_max,
-                 left_rms = excluded.left_rms,
-                 right_min = excluded.right_min,
-                 right_max = excluded.right_max,
-                 right_rms = excluded.right_rms",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 clip_id,
                 file_path,
@@ -5032,57 +5022,24 @@ pub fn commit_bake(
             ],
         )
         .map_err(database_write_error)?;
-
-    clear_lane_automation(&transaction, removed)?;
-    transaction.commit().map_err(database_write_error)?;
-    snapshot(connection)
-}
-
-/// Efface l'automation de la voie sur l'Ã©tendue cuite, et referme les bords.
-///
-/// Les deux nÅ“uds de repos ne sont pas une politesse : la voie continue aprÃ¨s le
-/// clip, et sans eux la ligne rejoindrait le nÅ“ud suivant en rampant depuis le
-/// dernier nÅ“ud d'avant â€” de l'automation que personne n'a demandÃ©e, en travers
-/// de ce qui suit.
-fn clear_lane_automation(
-    transaction: &Transaction<'_>,
-    removed: &RemovedAutomation,
-) -> Result<(), String> {
-    for (table, column, rest) in [
-        ("timeline_volume_nodes", "gain_db", DEFAULT_TRACK_GAIN_DB),
-        ("timeline_pan_nodes", "value", PAN_CENTRE),
-        ("timeline_filter_nodes", "value", 0.0),
-    ] {
-        transaction
-            .execute(
-                &format!("DELETE FROM {table} WHERE lane = ?1 AND beat >= ?2 AND beat <= ?3"),
-                params![removed.lane, removed.from_beat, removed.to_beat],
-            )
-            .map_err(database_write_error)?;
-        for beat in [removed.from_beat, removed.to_beat] {
-            transaction
-                .execute(
-                    &format!(
-                        "INSERT INTO {table} (lane, beat, {column}) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(lane, beat) DO UPDATE SET {column} = excluded.{column}"
-                    ),
-                    params![removed.lane, beat, rest],
-                )
-                .map_err(database_write_error)?;
-        }
+    if inserted != 1 {
+        return Err("The baked clip could not be attached.".into());
     }
-    Ok(())
+
+    transaction
+        .execute(
+            "UPDATE timeline_clips SET eq_settings=NULL WHERE id=?1",
+            [clip_id],
+        )
+        .map_err(database_write_error)?;
+    bake_automation::flatten(&transaction, removed)?;
+    let after = snapshot(&transaction)?;
+    transaction.commit().map_err(database_write_error)?;
+    Ok(after)
 }
 
-/// DÃ©fait une cuisson : l'automation revient, le fichier s'en va.
-///
-/// Ce qui a Ã©tÃ© dessinÃ© **depuis** la cuisson, sur cette voie et sur cette
-/// Ã©tendue, est remplacÃ© â€” deux automations ne peuvent pas occuper les mÃªmes
-/// temps. L'annulation le couvre, et le bouton le dit.
-///
-/// Le chemin du fichier est renvoyÃ© pour que l'appelant l'efface : le faire ici
-/// mettrait une Ã©criture sur disque dans une transaction de base de donnÃ©es, et
-/// un Ã©chec Ã  la validation laisserait un enregistrement sans son fichier.
+/// Restaure uniquement la portion appartenant encore au clip. Le WAV
+/// reste disponible pour les autres clips, projets et révisions d’historique.
 pub fn unbake_clip(
     connection: &mut Connection,
     clip_id: i64,
@@ -5098,44 +5055,19 @@ pub fn unbake_clip(
     let Some((file_path, serialised)) = record else {
         return Err("This clip is not baked.".to_owned());
     };
-    let removed: RemovedAutomation = serde_json::from_str(&serialised)
-        .map_err(|error| format!("The stored automation could not be read: {error}"))?;
-
     let transaction = connection.transaction().map_err(database_write_error)?;
-    for table in [
-        "timeline_volume_nodes",
-        "timeline_pan_nodes",
-        "timeline_filter_nodes",
-    ] {
+    let removed = bake_automation::restore(&transaction, clip_id, &serialised)?;
+    if let Some(printed) = &removed.printed {
+        let eq = printed
+            .eq
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         transaction
             .execute(
-                &format!("DELETE FROM {table} WHERE lane = ?1 AND beat >= ?2 AND beat <= ?3"),
-                params![removed.lane, removed.from_beat, removed.to_beat],
-            )
-            .map_err(database_write_error)?;
-    }
-    for (beat, gain_db) in &removed.volume {
-        transaction
-            .execute(
-                "INSERT INTO timeline_volume_nodes (lane, beat, gain_db) VALUES (?1, ?2, ?3)",
-                params![removed.lane, beat, gain_db],
-            )
-            .map_err(database_write_error)?;
-    }
-    for (beat, value) in &removed.pan {
-        transaction
-            .execute(
-                "INSERT INTO timeline_pan_nodes (lane, beat, value) VALUES (?1, ?2, ?3)",
-                params![removed.lane, beat, value],
-            )
-            .map_err(database_write_error)?;
-    }
-    for (beat, value, tension) in &removed.filter {
-        transaction
-            .execute(
-                "INSERT INTO timeline_filter_nodes (lane, beat, value, tension)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![removed.lane, beat, value, tension],
+                "UPDATE timeline_clips SET eq_settings=?1 WHERE id=?2",
+                params![eq, clip_id],
             )
             .map_err(database_write_error)?;
     }
@@ -5152,7 +5084,7 @@ pub fn unbake_clip(
     // entendre les effets qu'on vient justement de retirer. Ceux tirés de la
     // source restent, eux, intacts — c'est toute la raison de la clef à trois
     // colonnes. Les fichiers ne sont pas effacés ici, comme pour la cuisson :
-    // le balayage des orphelins s'en charge quand plus rien ne les désigne.
+    // seuls les WAV abandonnés du brouillon courant sont nettoyés à la fermeture.
     transaction
         .execute(
             "DELETE FROM clip_stems WHERE clip_id = ?1 AND from_bake = 1",
@@ -5201,12 +5133,10 @@ pub fn unbake_clip(
             break;
         }
     }
+    let after = snapshot(&transaction)?;
     transaction.commit().map_err(database_write_error)?;
 
-    Ok((
-        snapshot(connection)?,
-        if still_used { None } else { Some(file_path) },
-    ))
+    Ok((after, if still_used { None } else { Some(file_path) }))
 }
 
 fn rounded_bpm(bpm: f64) -> f64 {
@@ -5399,7 +5329,9 @@ mod tests {
                 [],
             )
             .unwrap();
-        let spec = super::prepare_bake(&store.connection, clip_id).unwrap();
+        let spec = super::prepare_bake(&store.connection, clip_id)
+            .unwrap()
+            .spec;
         let node = spec
             .plan
             .volume_nodes
@@ -7688,8 +7620,9 @@ mod tests {
             let outside = clip.visual_end_beat + 16.0;
             place(&store.connection, outside, -3.0);
 
-            let spec =
+            let job =
                 super::prepare_bake(&store.connection, clip.id).expect("the bake should prepare");
+            let spec = &job.spec;
             assert_eq!(spec.plan.clips.len(), 1, "un seul clip est cuit");
             assert!(
                 !spec.plan.limiter_enabled && !spec.plan.compressor_enabled,
@@ -7723,10 +7656,8 @@ mod tests {
             fs::write(&baked_file, []).expect("fake bake should be created");
             let after = super::commit_bake(
                 &mut store.connection,
-                clip.id,
+                &job,
                 &baked_file.to_string_lossy(),
-                1_500.0,
-                &spec.removed,
                 None,
             )
             .expect("the bake should commit");
@@ -8152,6 +8083,7 @@ mod tests {
     /// Un clip de quatre temps qui boucle, pour les tests de carrelage.
     fn looping_clip() -> TimelineClip {
         TimelineClip {
+            media_revision: String::new(),
             tempo_matching_enabled: true,
             id: 1,
             library_track_id: 1,
@@ -8267,9 +8199,8 @@ mod tests {
     /// il rejouait sa source, sans les effets qu'on y avait cuits, et sans
     /// l'automation qu'il fallait pour décuire. Rien ne le signalait.
     ///
-    /// Elles sont désormais versées dans une table d'attente avant la
-    /// suppression, waveforms comprises, et reprises quand le clip revient avec
-    /// son identifiant d'origine.
+    /// La révision de l'instantané doit donc décrire les deux tables,
+    /// waveforms comprises, même lorsque les WAV sont momentanément absents.
     #[test]
     fn deleting_a_baked_clip_and_undoing_gives_its_bake_back() {
         let suffix = SystemTime::now()
@@ -8370,16 +8301,14 @@ mod tests {
                 .expect("la voix séparée doit être revenue");
             assert_eq!(stem, "C:/mix/stems/vox.wav");
 
-            // L'attente est vidée de ce qu'elle a rendu : une seconde
-            // suppression, après un décuissonnage, ne doit pas faire revenir une
-            // cuisson périmée.
+            // L'ancienne réserve par numéro ne doit plus intervenir.
             let held: i64 = store
                 .connection
                 .query_row("SELECT COUNT(*) FROM removed_clip_bakes", [], |row| {
                     row.get(0)
                 })
                 .expect("count");
-            assert_eq!(held, 0, "l'attente ne garde pas ce qu'elle a rendu");
+            assert_eq!(held, 0, "aucune référence par numéro seul");
         }
 
         let _ = fs::remove_file(&database_path);
@@ -9133,7 +9062,7 @@ mod tests {
                 .expect("bake should be recorded");
 
             // Sans stem choisi, on entend le fichier cuit.
-            let (path, from_ms) = clip_audio_source(
+            let (path, from_ms, _) = clip_audio_source(
                 &store.connection,
                 clip_id,
                 "full",
@@ -9143,7 +9072,7 @@ mod tests {
             assert_eq!(from_ms, 250.0);
 
             // Avec `VOX`, on entend la voix **de ce WAV**, pas celle du morceau.
-            let (path, from_ms) = clip_audio_source(
+            let (path, from_ms, _) = clip_audio_source(
                 &store.connection,
                 clip_id,
                 "vocals",
@@ -9166,7 +9095,7 @@ mod tests {
                     params![clip_id],
                 )
                 .expect("the bake stem should go");
-            let (path, _) = clip_audio_source(
+            let (path, _, _) = clip_audio_source(
                 &store.connection,
                 clip_id,
                 "vocals",

@@ -20,6 +20,7 @@ import {
 import { createTempoClock, tempoBpmAtBeat, tempoCurveGeometry, tempoSecondsAtBeat } from "../lib/tempoCurve";
 import { clipAtAnchor, clipLoopTurns, clipSourceBeat, minimumClipAnchor, projectClip, sourceClip } from "../lib/clipClock";
 import { BEATS_PER_MEASURE, snapTimelineBeat } from "../lib/timelineSnap";
+import { TimelineNavigator } from "../lib/timelineNavigator";
 import { resolveTimelineInsert, timelineDropConflict } from "../lib/timelineInsert";
 import { InsertClipDialog } from "./InsertClipDialog";
 import { TimelineSearch } from "./TimelineSearch";
@@ -89,10 +90,13 @@ import {
   minimumTimelineZoom,
   timelineSeekBeat,
   timelineContentLayout,
+  timelineOriginPx,
+  timelinePlayheadX,
+  VIEW_RENDER_STEP_PX,
   visibleMeasures,
 } from "../lib/timelineZoom";
 import type { LiveTransport } from "../lib/liveTransport";
-import { nodesAcross, visibleBeatRange } from "../lib/automationWindow";
+import { indexAutomation, nodesAcross, visibleBeatRange } from "../lib/automationWindow";
 import {
   EFFECT_TINTS,
   PLAYED_EFFECTS,
@@ -180,16 +184,6 @@ const MAX_ZOOM_DELTA_PER_FRAME = 96;
 /** Idle delay after which the viewport follows the playhead again. */
 const MANUAL_SCROLL_RELEASE_MS = 2_500;
 /**
- * De combien la vue peut glisser avant qu'un rendu React redevienne utile.
- *
- * Déplacer la vue ne demande que trois écritures dans le DOM ; ce qui coûte,
- * c'est reconstruire les marqueurs et les waveforms, et cela ne sert à rien
- * tant qu'on n'a pas découvert de contenu neuf. Un peu moins que la marge de
- * 256 px que `waveformWindow` garde de chaque côté, pour que la tranche déjà
- * construite couvre toujours ce qu'on voit.
- */
-const VIEW_RENDER_STEP_PX = 192;
-/**
  * How close, on screen, the pointer must be to a filter curve's edge to grab it
  * rather than adjust its depth. A pixel distance keeps the target the same size
  * at every zoom level, where a distance in beats would vanish when zoomed out.
@@ -236,6 +230,7 @@ interface TimelinePanelProps {
   onClearTimeline?: () => Promise<void>;
   onClearEverything?: () => Promise<void>;
   onSaveProject: () => Promise<void>;
+  onPackProject: () => Promise<void>;
   onLoadProject: () => Promise<void>;
   /** Ouvre la boîte du bounce : le rendu ne part qu'une fois les options vues. */
   onBounceMix: () => void;
@@ -461,6 +456,7 @@ export function TimelinePanel({
   onClearTimeline,
   onClearEverything,
   onSaveProject,
+  onPackProject,
   onLoadProject,
   onBounceMix,
   onTogglePlayback,
@@ -861,6 +857,8 @@ export function TimelinePanel({
   }, [applyTimelineZoom]);
 
   const timelineBody = useRef<HTMLDivElement | null>(null);
+  const playhead = useRef<HTMLDivElement | null>(null);
+  const hasClips = timeline.clips.length > 0;
   const scrollbarThumb = useRef<HTMLDivElement | null>(null);
   const scrollReleaseTimer = useRef<number | null>(null);
 
@@ -890,17 +888,6 @@ export function TimelinePanel({
   });
 
   /**
-   * Place la vue sans passer par un rendu.
-   *
-   * Deux écritures — le défilement natif du viewport et le curseur de la barre
-   * de navigation — là où l'application re-rendait entièrement.
-   *
-   * Le contenu ne se translate plus : en rendu logiciel, cette transformation
-   * forçait Chromium à repeindre son sous-arbre complet, waveforms comprises.
-   * La marge virtuelle est statique; seul `scrollLeft` avance à l'intérieur.
-   * Un rendu n'est redemandé qu'au franchissement de `VIEW_RENDER_STEP_PX`.
-   */
-  /**
    * Les rectangles des passes en cours, avec le beat où chacune a commencé.
    *
    * Leur largeur est écrite **par le tracé**, pas par un rendu : une passe
@@ -915,6 +902,17 @@ export function TimelinePanel({
     const position = livePositionBeat.current;
     const displayed = manualScrollBeat.current ?? position;
     viewBeat.current = displayed;
+    const layout = timelineContentLayout(
+      displayed, geometry.pixelsPerBeat, geometry.contentWidth, geometry.viewportWidth,
+    );
+    const follows = layout.paddingPx > 0;
+    if (playhead.current && geometry.viewportWidth > 0) {
+      // Keep the musical origin shared with the tracks. Translate just the
+      // marker from the CSS centre without triggering layout on each tick.
+      const x = timelinePlayheadX(position, geometry.pixelsPerBeat, layout);
+      const delta = x - geometry.viewportWidth / 2;
+      playhead.current.style.transform = delta === 0 ? "" : `translateX(calc(-50% + ${delta}px))`;
+    }
 
     const scrollElement = timelineScroll.current;
     if (scrollElement) {
@@ -944,9 +942,6 @@ export function TimelinePanel({
        * quelle que soit l'échelle et quel que soit l'endroit du mix.
        */
       const content = scrollElement.firstElementChild as HTMLElement | null;
-      const targetScroll = geometry.contentWidth > geometry.viewportWidth
-        ? Math.max(0, displayed * geometry.pixelsPerBeat)
-        : 0;
       if (content) {
         /* `translateX` et non `translate3d` : le second force la promotion en
            calque composité, et ce calque fait jusqu'à quatre cent soixante
@@ -954,7 +949,7 @@ export function TimelinePanel({
            cran de zoom oblige à re-rastériser entièrement — d'où une image
            blanche le temps qu'elles reviennent. Une transformation en deux
            dimensions déplace le contenu sans réclamer de calque à soi. */
-        content.style.transform = `translateX(${-targetScroll}px)`;
+        content.style.transform = follows ? `translateX(${layout.offsetPx}px)` : "none";
       }
     }
     if (scrollbarThumb.current) {
@@ -972,7 +967,7 @@ export function TimelinePanel({
     }
 
     const driftPx = Math.abs(displayed - renderedBeatRef.current) * geometry.pixelsPerBeat;
-    if (driftPx >= VIEW_RENDER_STEP_PX) {
+    if (follows && driftPx >= VIEW_RENDER_STEP_PX) {
       renderedBeatRef.current = displayed;
       setRenderedBeat(displayed);
     }
@@ -1058,7 +1053,7 @@ export function TimelinePanel({
     contentWidth,
     viewportWidth,
   );
-  const visibleContentFromPx = -(renderedLayout.paddingPx + renderedLayout.offsetPx);
+  const visibleContentFromPx = -timelineOriginPx(renderedLayout);
 
   /*
    * The audio engine owns every clip; React only needs the clips that can be
@@ -1133,7 +1128,7 @@ export function TimelinePanel({
      pendant le calcul React, permettait à un tick du transport d'appeler
      `paintView` avec la nouvelle géométrie alors que le DOM portait encore
      l'ancienne — la définition exacte de la frame désynchronisée observée. */
-  const contentNeedsNativeScroll = contentWidth > viewportWidth;
+  const followsPlayhead = renderedLayout.paddingPx > 0;
   const currentScrollRatio = totalBeats > 0 ? Math.max(0, Math.min(1, viewBeat.current / totalBeats)) : 0;
   const thumbLeftPercent = currentScrollRatio * (100 - thumbWidthPercent);
 
@@ -1157,6 +1152,7 @@ export function TimelinePanel({
     writeCurrentBpm(tempoBpmAtBeat(displayTempoPointsRef.current, livePositionBeat.current));
   }, [
     contentWidth,
+    hasClips,
     liveTransport,
     paintView,
     pixelsPerBeat,
@@ -1166,30 +1162,11 @@ export function TimelinePanel({
     writeCurrentBpm,
   ]);
 
+  const [timelineNavigator] = useState(() => new TimelineNavigator());
+  useLayoutEffect(() => timelineNavigator.cancel, [timelineNavigator]);
+
   const handleScrollbarPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const track = event.currentTarget;
-    const rect = track.getBoundingClientRect();
-    releaseManualScroll();
-    const updateScrollFromPointer = (clientX: number) => {
-      const clickX = clientX - rect.left;
-      const ratio = Math.max(0, Math.min(1, clickX / rect.width));
-      const targetBeat = ratio * totalBeats;
-      void onSeek(Math.max(0, Math.min(totalBeats, targetBeat)));
-    };
-
-    updateScrollFromPointer(event.clientX);
-
-    const handlePointerMove = (moveEvent: PointerEvent) => {
-      updateScrollFromPointer(moveEvent.clientX);
-    };
-
-    const handlePointerUp = () => {
-      window.removeEventListener("pointermove", handlePointerMove);
-      window.removeEventListener("pointerup", handlePointerUp);
-    };
-
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", handlePointerUp);
+    if (!busy && timelineNavigator.start(event, totalBeats, onSeek)) releaseManualScroll();
   };
 
   useEffect(() => () => {
@@ -1467,7 +1444,7 @@ export function TimelinePanel({
       pixelsPerBeat,
     );
     releaseManualScroll();
-    void onSeek(Math.max(0, Math.min(projectEndBeat, requestedBeat)));
+    timelineNavigator.click(Math.max(0, Math.min(projectEndBeat, requestedBeat)), onSeek);
   };
 
   const startClipDrag = (event: ReactPointerEvent<HTMLDivElement>, clip: TimelineClip) => {
@@ -2423,19 +2400,20 @@ export function TimelinePanel({
      segment plat de plus ne coûte rien, et cela garde la courbe identique là
      où on la regarde. */
   const curveWindow = visibleBeatRange(
-    renderedBeat,
+    visibleContentFromPx,
     pixelsPerBeat,
     viewportWidth,
     VIEW_RENDER_STEP_PX,
   );
   const { fromBeat: curveFromBeat, toBeat: curveToBeat } = curveWindow;
+  const volumeIndex = useMemo(() => indexAutomation(timeline.volumeNodes), [timeline.volumeNodes]);
+  const panIndex = useMemo(() => indexAutomation(timeline.panNodes), [timeline.panNodes]);
   const automationPaths = useMemo(() => TIMELINE_LANES.map((lane) => {
     const preview = previewVolumeNodes(lane);
     const low = preview ? Math.min(shapePreview!.startBeat, shapePreview!.endBeat) : 0;
     const high = preview ? Math.max(shapePreview!.startBeat, shapePreview!.endBeat) : 0;
-    const points = timeline.volumeNodes
+    const points = volumeIndex.manual
       .filter((node) => node.lane === lane)
-      .filter((node) => node.drawGroupId === null)
       .filter((node) => !preview || node.beat < low || node.beat > high)
       .map((node) => ({ ...node, ...(volumeDrafts[node.id] ?? {}) }))
       .concat(preview ? preview.map((node, index) => ({
@@ -2463,6 +2441,7 @@ export function TimelinePanel({
     shapePreview,
     showVolumeAutomation,
     timeline.volumeNodes,
+    volumeIndex,
     volumeDrafts,
   ]);
 
@@ -2470,14 +2449,12 @@ export function TimelinePanel({
      samples for a smooth envelope without turning the timeline into the same
      number of DOM-visible points or one enormous lane-wide path. */
   const drawVisualPointLimit = Math.max(32, Math.ceil(viewportWidth * DRAW_VISUAL_POINTS_PER_PIXEL));
-  const volumeDrawPaths = useMemo(() => timeline.drawGroups
+  const volumeDrawPaths = useMemo(() => !showVolumeAutomation ? [] : timeline.drawGroups
     .filter((group) => group.kind === "volume")
     .filter((group) => group.endBeat >= curveFromBeat && group.startBeat <= curveToBeat)
     .flatMap((group) => {
-      const nodes = timeline.volumeNodes
-        .filter((node) => node.drawGroupId === group.id)
-        .sort((left, right) => left.beat - right.beat);
-      if (nodes.length === 0) return [];
+      const nodes = volumeIndex.byDraw.get(group.id);
+      if (!nodes?.length) return [];
       const visible = compactDrawPoints(
         nodesAcross(nodes, curveFromBeat, curveToBeat),
         drawVisualPointLimit,
@@ -2492,16 +2469,16 @@ export function TimelinePanel({
     drawVisualPointLimit,
     pixelsPerBeat,
     timeline.drawGroups,
-    timeline.volumeNodes,
+    volumeIndex,
+    showVolumeAutomation,
   ]);
 
   const panPaths = useMemo(() => TIMELINE_LANES.map((lane) => {
     const preview = previewPanNodes(lane);
     const low = preview ? Math.min(shapePreview!.startBeat, shapePreview!.endBeat) : 0;
     const high = preview ? Math.max(shapePreview!.startBeat, shapePreview!.endBeat) : 0;
-    const points = timeline.panNodes
+    const points = panIndex.manual
       .filter((node) => node.lane === lane)
-      .filter((node) => node.drawGroupId === null)
       .filter((node) => !preview || node.beat < low || node.beat > high)
       .map((node) => ({ ...node, ...(panDrafts[node.id] ?? {}) }))
       .concat(preview ? preview.map((node, index) => ({
@@ -2534,16 +2511,15 @@ export function TimelinePanel({
     shapePreview,
     showPanAutomation,
     timeline.panNodes,
+    panIndex,
   ]);
 
-  const panDrawPaths = useMemo(() => timeline.drawGroups
+  const panDrawPaths = useMemo(() => !showPanAutomation ? [] : timeline.drawGroups
     .filter((group) => group.kind === "pan")
     .filter((group) => group.endBeat >= curveFromBeat && group.startBeat <= curveToBeat)
     .flatMap((group) => {
-      const nodes = timeline.panNodes
-        .filter((node) => node.drawGroupId === group.id)
-        .sort((left, right) => left.beat - right.beat);
-      if (nodes.length === 0) return [];
+      const nodes = panIndex.byDraw.get(group.id);
+      if (!nodes?.length) return [];
       const visible = compactDrawPoints(
         nodesAcross(nodes, curveFromBeat, curveToBeat),
         drawVisualPointLimit,
@@ -2558,7 +2534,8 @@ export function TimelinePanel({
     drawVisualPointLimit,
     pixelsPerBeat,
     timeline.drawGroups,
-    timeline.panNodes,
+    panIndex,
+    showPanAutomation,
   ]);
 
   /* Les nœuds rangés par effet. Deux lecteurs s'en servent — les régions
@@ -2955,9 +2932,18 @@ export function TimelinePanel({
                 type="button"
                 disabled={busy}
                 onClick={() => void onSaveProject()}
-                title="Save this session to a portable project file"
+                title="Save a project with links to the original audio files"
               >
                 SAVE
+              </button>
+              <button
+                className="help-btn"
+                type="button"
+                disabled={busy}
+                onClick={() => void onPackProject()}
+                title="Copy the project, entire Library, stems and BAKE audio to an empty folder"
+              >
+                PACK
               </button>
               <button
                 className="help-btn"
@@ -3106,12 +3092,12 @@ export function TimelinePanel({
           ref={timelineScroll}
         >
           <div
-            className="timeline-content timeline-content--following"
+            className="timeline-content"
             style={{
               width: contentWidth,
-              boxSizing: contentNeedsNativeScroll ? "content-box" : "border-box",
-              paddingInline: contentNeedsNativeScroll ? viewportWidth / 2 : 0,
-              marginLeft: contentNeedsNativeScroll ? 0 : Math.max(0, (viewportWidth - contentWidth) / 2),
+              boxSizing: "content-box",
+              paddingInline: renderedLayout.paddingPx,
+              marginLeft: followsPlayhead ? 0 : renderedLayout.offsetPx,
             }}
           >
           <div className="timeline-ruler" onClick={handleTimelineSeek}>
@@ -3502,7 +3488,7 @@ export function TimelinePanel({
               ))}
             </svg>
 
-            {showPanAutomation && timeline.panNodes.filter((node) => node.drawGroupId === null).map((node) => {
+            {showPanAutomation && panIndex.manual.map((node) => {
               const draft = panDrafts[node.id];
               const beat = draft?.beat ?? node.beat;
               const value = draft?.value ?? node.value;
@@ -3547,7 +3533,7 @@ export function TimelinePanel({
               );
             })}
 
-            {showVolumeAutomation && timeline.volumeNodes.filter((node) => node.drawGroupId === null).map((node) => {
+            {showVolumeAutomation && volumeIndex.manual.map((node) => {
               const draft = volumeDrafts[node.id];
               const beat = draft?.beat ?? node.beat;
               const gainDb = draft?.gainDb === undefined ? node.gainDb : draft.gainDb;
@@ -3659,6 +3645,7 @@ export function TimelinePanel({
                 : true;
               const live = clipAtAnchor(liveClip(clip), anchorBeat, playbackClock);
               const visualStartBeat = live.visualStartBeat;
+              const viewFromClipPx = visibleContentFromPx - visualStartBeat * pixelsPerBeat;
               const liveDurationBeats = live.visualEndBeat - live.visualStartBeat;
               const clipWidth = Math.max(0, liveDurationBeats * pixelsPerBeat);
               const trimEdge = hoveredTrim?.clipId === clip.id ? hoveredTrim.edge : null;
@@ -3912,8 +3899,8 @@ export function TimelinePanel({
                           clip.bakeIsMissing
                             ? "Baked, but its file is gone — the clip is playing its source. Click to undo and get the automation back, then bake again."
                             : clip.isBaked
-                              ? "Baked — click to undo it and bring the automation back (replaces what was drawn since)"
-                              : "Bake this clip: render its EQ and this lane's automation into its own file, then flatten the lane under it"
+                              ? "UNBAKE — restore the original EQ and automation, replacing edits in this baked section only."
+                              : "BAKE — print EQ, filter, volume and pan to 32-bit float stereo. The fader returns to −4 dB (no extra gain)."
                         }
                       >
                         {clip.bakeIsMissing ? "BAKE?" : "BAKE"}
@@ -3947,7 +3934,9 @@ export function TimelinePanel({
                       </button>
                     </div>
                   </div>
-                  {clipLoopTurns(live, pixelsPerBeat, playbackClock).map((turn, index) => (
+                  {clipLoopTurns(live, pixelsPerBeat, playbackClock, {
+                    fromPx: viewFromClipPx, widthPx: viewportWidth,
+                  }).map((turn, index) => (
                   <div
                     key={turn.key}
                     className={`clip-waveform-turn${index > 0 || turn.offsetPx > 0 ? " clip-waveform-turn--repeat" : ""}`}
@@ -3983,9 +3972,7 @@ export function TimelinePanel({
                        Elles sont celles du tour, et non celles du clip : une
                        boucle en compte plusieurs, chacun avec sa propre
                        tranche de source à dessiner. */
-                    visibleFromPx={
-                      visibleContentFromPx - visualStartBeat * pixelsPerBeat - turn.offsetPx
-                    }
+                    visibleFromPx={viewFromClipPx - turn.offsetPx}
                     visibleWidthPx={viewportWidth}
                   />
                   </div>
@@ -4001,8 +3988,8 @@ export function TimelinePanel({
           </div>
           </div>
         </div>
-        {timeline.clips.length > 0 && (
-          <div className="timeline-playhead timeline-playhead--fixed" aria-hidden="true">
+        {hasClips && (
+          <div ref={playhead} className="timeline-playhead" aria-hidden="true">
             <span />
           </div>
         )}
@@ -4014,6 +4001,10 @@ export function TimelinePanel({
         className="timeline-horizontal-scrollbar"
         title="Timeline Horizontal Navigator - Click or drag to scroll timeline position"
         onPointerDown={handleScrollbarPointerDown}
+        onPointerMove={timelineNavigator.move}
+        onPointerUp={timelineNavigator.release}
+        onPointerCancel={timelineNavigator.interrupt}
+        onLostPointerCapture={timelineNavigator.interrupt}
       >
         <div className="timeline-scrollbar-track">
           <div

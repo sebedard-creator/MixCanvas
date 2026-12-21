@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { createLiveTransport } from "./liveTransport";
+import { acceptTransportPoll, createLiveTransport } from "./liveTransport";
 import type { TimelineTransportSnapshot } from "../timeline/types";
 
 const STOPPED: TimelineTransportSnapshot = {
@@ -9,6 +9,7 @@ const STOPPED: TimelineTransportSnapshot = {
   meterLeft: 0,
   meterRight: 0,
   meterOverload: false,
+  meterReduction: false,
 };
 
 function at(positionBeat: number): TimelineTransportSnapshot {
@@ -16,6 +17,28 @@ function at(positionBeat: number): TimelineTransportSnapshot {
 }
 
 describe("createLiveTransport", () => {
+  it("ignores replies from before an edit, including after a quick restart", () => {
+    const transport = createLiveTransport(at(4));
+    const beforeEdit = transport.read();
+    const paused = { ...STOPPED, positionBeat: 4 };
+    const changes: TimelineTransportSnapshot[] = [];
+    const publish = (state: TimelineTransportSnapshot) => {
+      changes.push(state);
+      transport.publish(state);
+    };
+    publish(paused);
+    acceptTransportPoll(transport, beforeEdit, at(4.1), publish);
+    expect(transport.read()).toBe(paused);
+    const restarted = at(4);
+    publish(restarted);
+    acceptTransportPoll(transport, beforeEdit, STOPPED, publish);
+    expect(transport.read()).toBe(restarted);
+    acceptTransportPoll(transport, restarted, at(5), publish);
+    expect(transport.read().positionBeat).toBe(5);
+    acceptTransportPoll(transport, transport.read(), STOPPED, publish);
+    expect(changes).toEqual([paused, restarted, STOPPED]);
+  });
+
   it("gives the latest position to whoever asks, at any moment", () => {
     const transport = createLiveTransport(STOPPED);
     expect(transport.read().positionBeat).toBe(0);
